@@ -3,6 +3,7 @@ import { fontResource, useFontSettings, type FontRole, type ImportedFont } from 
 import { fontTextHTML } from "../core/font-text-html"
 import { safeTimeout } from "../core/guarded"
 import { AnimText } from "./anim-text"
+import { RevealingText } from "./revealing-text"
 
 type FontTextProps = {
   text: string
@@ -17,6 +18,7 @@ type FontTextProps = {
   /** false 关闭系统文本选择（自绘长按菜单场景用，避免选择栏抢长按手势）。 */
   selectable?: boolean
   animated?: boolean
+  reveal?: boolean
   foregroundStyle?: any
   gradientColors?: [string, string]
   onChanged?: (value: string) => void
@@ -59,7 +61,7 @@ function sweepStaleFontPages(): void {
 sweepStaleFontPages()
 
 // fontTextHTML 的 HTML/CSS/JS 改动后必须递增，否则会继续复用旧共享页面。
-const FONT_PAGE_VERSION = 3
+const FONT_PAGE_VERSION = 4
 const fontPages = new Map<string, Promise<string>>()
 
 function pageHash(value: string): string {
@@ -130,6 +132,8 @@ function SystemText(props: FontTextProps) {
     <TextField title="" value={props.text} onChanged={value => props.onChanged?.(value)}
       onSubmit={props.onTextSubmit} submitLabel="send"
       axis="vertical" lineLimit={{ min: 4, max: 9 }} />
+  ) : props.reveal ? (
+    <RevealingText {...props} />
   ) : props.animated ? (
     <AnimText anim="interpolate" dur={0.4} foregroundStyle={props.foregroundStyle} lineSpacing={lineSpacing} {...(props.selectable === false ? {} : { textSelection: true })}>{props.text}</AnimText>
   ) : (
@@ -152,8 +156,8 @@ function ImportedFontText(props: FontTextProps & { selectedFont: ImportedFont })
 
   function syncText() {
     if (!ready.current) return
-    const text = JSON.stringify(current.current.text)
-    void controller.evaluateJavaScript(`window.setText(${text}, ${editVersion.current}); return true`).catch(() => {
+    const { text, reveal } = current.current
+    void controller.evaluateJavaScript(`window.setText(${JSON.stringify(text)}, ${editVersion.current}, ${!!reveal}); return true`).catch(() => {
       if (mounted.current) setError("字体显示失败，已使用系统字体。")
     })
   }

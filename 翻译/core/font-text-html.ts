@@ -1,3 +1,5 @@
+import { WEB_TEXT_REVEAL_CSS, WEB_TEXT_REVEAL_SCRIPT } from "./web-text-reveal"
+
 // Only UUID-based local filenames reach CSS; text is never interpreted as HTML.
 export function fontTextHTML(options: {
   filename: string
@@ -35,12 +37,16 @@ html,body { margin:0; padding:0; overflow:hidden; background:#fff; color:#000; }
 #text { display:block; width:100%; box-sizing:border-box; margin:0; padding:0; border:0; outline:0; background:transparent; color:inherit; ${gradient} font:${size}px/${lineHeight} -apple-system,sans-serif; white-space:pre-wrap; overflow-wrap:anywhere; -webkit-text-size-adjust:100%; -webkit-user-select:text; user-select:text; opacity:0; }
 textarea#text { resize:none; min-height:100px; max-height:230px; overflow-y:auto; border-radius:0; }
 textarea::placeholder { color:#aaa; }
+${WEB_TEXT_REVEAL_CSS}
 </style></head><body>${options.editable ? '<textarea id="text" dir="auto" aria-label="原文" enterkeyhint="send"></textarea>' : '<div id="text" dir="auto"></div>'}
 <script>
 const el = document.getElementById('text');
 const editable = ${options.editable};
 let editVersion = 0;
 let lastHeight = -1;
+let shown = false;
+let revealPending = false;
+${WEB_TEXT_REVEAL_SCRIPT}
 window.fontState = 'loading';
 function post(value) {
   try {
@@ -66,18 +72,32 @@ function scheduleMeasure() {
   if (measureTimer) clearTimeout(measureTimer)
   measureTimer = setTimeout(() => { measureTimer = 0; measure() }, 30)
 }
-function reveal() { el.style.opacity='1' }
+function reveal() {
+  shown = true;
+  el.style.opacity = '1';
+  if (revealPending) {
+    revealPending = false;
+    lingoRevealText(el, el.textContent, false, 0);
+  }
+}
 window.setSelectable = function(value) {
   if (editable) return
   el.style.webkitUserSelect = value ? 'text' : 'none'
   el.style.userSelect = value ? 'text' : 'none'
 }
 window.setSelectable(${options.editable || options.selectable !== false})
-window.setText = function(text, expectedVersion) {
+window.setText = function(text, expectedVersion, animate) {
   if (editable) {
     if (el.composing || expectedVersion !== editVersion) return;
-    if(el.value !== text) el.value=text;
-  } else if(el.textContent !== text) el.textContent=text;
+    if (el.value !== text) el.value = text;
+  } else if (el.textContent !== text) {
+    if (animate && shown) {
+      lingoRevealText(el, text, text.startsWith(el.textContent), 0);
+    } else {
+      el.textContent = text;
+      revealPending = animate === true;
+    }
+  }
   scheduleMeasure();
 };
 window.setText(${json(options.text)}, 0);

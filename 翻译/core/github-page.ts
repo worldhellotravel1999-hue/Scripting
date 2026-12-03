@@ -1,6 +1,7 @@
 import { formatGitHubReleaseDate, type GitHubReleaseInfo } from "./github"
 import { githubAvatarURL } from "./github-url"
 import { parseHTML } from "./linkedom"
+import { WEB_TEXT_REVEAL_CSS, WEB_TEXT_REVEAL_SCRIPT } from "./web-text-reveal"
 
 /**
  * 把 GitHub Release 的正文 HTML 变成可翻译的网页。
@@ -629,10 +630,12 @@ a:active { opacity: 0.62; }
   .release-title { font-size: 27px; }
   .markdown-body { font-size: 15.5px; }
 }
+${WEB_TEXT_REVEAL_CSS}
 `
 
 const SCRIPT = `
 (function () {
+  ${WEB_TEXT_REVEAL_SCRIPT}
   var nodes = Array.prototype.slice.call(document.querySelectorAll('[data-lingo-i]'));
   var originals = {};
   var translations = {};
@@ -642,25 +645,42 @@ const SCRIPT = `
     originals[i] = el.textContent;
   });
   function apply() {
+    var next = [];
+    var order = 0;
+    var height = window.innerHeight;
+    // Read geometry before writing any text so a large batch only lays out once.
     nodes.forEach(function (el) {
       var i = el.getAttribute('data-lingo-i');
-      var value = mode === 'original' ? originals[i] : (translations[i] != null ? translations[i] : originals[i]);
-      if (el.textContent !== value) el.textContent = value;
+      var value = mode === 'translated' && translations[i] != null ? translations[i] : originals[i];
+      if (el.textContent === value) return;
+      var animate = false;
+      if (value !== originals[i] && !lingoReduceMotion.matches) {
+        var rect = el.getBoundingClientRect();
+        animate = rect.bottom > 0 && rect.top < height;
+      }
+      next.push({ element: el, text: value, animate: animate });
+    });
+    next.forEach(function (change) {
+      if (change.animate) {
+        lingoRevealText(change.element, change.text, change.text.startsWith(change.element.textContent), Math.min(order++ * 36, 180));
+      } else {
+        change.element.textContent = change.text;
+      }
     });
   }
-  window.__lingoSet = function (map) {
+  window.__lingoSet = function (map, nextMode, replace) {
+    if (replace === true) translations = {};
     if (map && typeof map === 'object') {
       for (var key in map) {
         if (Object.prototype.hasOwnProperty.call(map, key)) translations[key] = String(map[key]);
       }
     }
+    if (nextMode != null) mode = nextMode === 'original' ? 'original' : 'translated';
     apply();
     return true;
   };
   window.__lingoMode = function (next) {
-    mode = next === 'original' ? 'original' : 'translated';
-    apply();
-    return true;
+    return window.__lingoSet(null, next, false);
   };
   window.__lingoCount = nodes.length;
   window.__lingoAssets = function (html) {

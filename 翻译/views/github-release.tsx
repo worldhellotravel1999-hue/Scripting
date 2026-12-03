@@ -410,6 +410,7 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
   const [translationToken, setTranslationToken] = useState(0)
   const [mode, setMode] = useState<ViewMode>("translated")
   const translationRequestRef = useRef(0)
+  const [translationPass, setTranslationPass] = useState(0)
   const forceTranslationRef = useRef(false)
   /** 点了「重新翻译」手动触发后为 true；进入页面的自动翻译不弹右下角胶囊。 */
   const manualRunRef = useRef(false)
@@ -540,6 +541,7 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
       return () => { active = false }
     }
 
+    setTranslationPass((value) => value + 1)
     setTranslations(null)
     setTranslationState("loading")
     setTranslationProgress(`Translating 0/${page.segments.length} sections...`)
@@ -623,7 +625,8 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
     // 页面脚本在 </body> 前才定义 __lingoSet。loadFile 返回与脚本执行之间
     // 偶尔有极短的空窗；只注入一次会在空窗里抛异常，译文就再也进不去。
     // 未 attach / 未 ready 都做有限重试，成功后才把页面显示出来。
-    const script = `if (typeof window.__lingoSet !== "function") return false; window.__lingoSet(${JSON.stringify(map)}); window.__lingoMode(${JSON.stringify(mode)}); return true`
+    const reset = translationState === "loading" && translations === null && translationPass > 0
+    const script = `if (typeof window.__lingoSet !== "function") return false; return window.__lingoSet(${JSON.stringify(map)}, ${JSON.stringify(mode)}, ${reset})`
     let active = true
     let attempts = 0
     const apply = async () => {
@@ -651,7 +654,7 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
     }
     void apply()
     return () => { active = false }
-  }, [pageReady, prepared, translations, mode, controller])
+  }, [pageReady, prepared, translations, mode, translationState, translationPass, controller])
 
   function retryPage() {
     setLoadState("loading")

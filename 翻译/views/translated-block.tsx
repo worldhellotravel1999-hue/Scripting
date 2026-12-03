@@ -79,6 +79,7 @@ export function TranslatedBlock(props: {
       autoCorrectSourceLanguage
       translationOnly={props.translationOnly}
       translationFirst={props.translationFirst}
+      revealTranslation
       translationToken={props.translationToken}
       translationHost={props.translationHost}
       priority={props.priority}

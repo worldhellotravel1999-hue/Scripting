@@ -94,6 +94,7 @@ type TranslationCardProps = {
   translationOnly?: boolean
   /** 译文显示在原文上方（App Store 分享页用），其余布局不变。 */
   translationFirst?: boolean
+  revealTranslation?: boolean
   /** 变化时强制重新翻译（刷新按钮用），即使内容相同。 */
   translationToken?: number
   allowsReplacement?: boolean
@@ -851,12 +852,12 @@ export function TranslationCard(props: TranslationCardProps) {
           {item.text ? (
             menuActions ? (
               <ZStack alignment="leading" frame={{ maxWidth: "infinity" as any, alignment: "leading" as any }}>
-                <FontText role="target" animated={!translationOnly && !longText} selectable={false} flat={props.flat} darkBackground={props.darkBackground} foregroundStyle={props.foregroundStyle} gradientColors={props.gradientColors} lineSpacing={4} text={item.text} />
+                <FontText role="target" reveal={props.revealTranslation} animated={!translationOnly && !longText} selectable={false} flat={props.flat} darkBackground={props.darkBackground} foregroundStyle={props.foregroundStyle} gradientColors={props.gradientColors} lineSpacing={4} text={item.text} />
                 {menuOverlay(() => menuActions.target(item.text))}
               </ZStack>
             ) : (
               <VStack alignment="leading" contextMenu={{ menuItems: <CopyButton title="复制" text={item.text} /> }}>
-                <FontText role="target" animated={!translationOnly && !longText} selectable={!longText} flat={props.flat} darkBackground={props.darkBackground} foregroundStyle={props.foregroundStyle} gradientColors={props.gradientColors} lineSpacing={4} text={item.text} />
+                <FontText role="target" reveal={props.revealTranslation} animated={!translationOnly && !longText} selectable={!longText} flat={props.flat} darkBackground={props.darkBackground} foregroundStyle={props.foregroundStyle} gradientColors={props.gradientColors} lineSpacing={4} text={item.text} />
               </VStack>
             )
           ) : null}
