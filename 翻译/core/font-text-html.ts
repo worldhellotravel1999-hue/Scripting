@@ -1,4 +1,5 @@
 import { WEB_TEXT_REVEAL_CSS, WEB_TEXT_REVEAL_SCRIPT } from "./web-text-reveal"
+import { TYPEWRITER_LIMIT } from "./reveal-plan"
 
 // Only UUID-based local filenames reach CSS; text is never interpreted as HTML.
 export function fontTextHTML(options: {
@@ -47,6 +48,9 @@ let lastHeight = -1;
 let shown = false;
 let revealPending = false;
 ${WEB_TEXT_REVEAL_SCRIPT}
+// 译文卡：短句逐字渐显，长说明整段一次淡入（与原生 RevealingText 的阈值一致），
+// 否则每帧流式进度都要重建几十个逐字 span 并重排整篇。
+const lingoRevealOptions = { plainSuffixLength: ${TYPEWRITER_LIMIT} };
 window.fontState = 'loading';
 function post(value) {
   try {
@@ -77,7 +81,7 @@ function reveal() {
   el.style.opacity = '1';
   if (revealPending) {
     revealPending = false;
-    lingoRevealText(el, el.textContent, false, 0);
+    lingoRevealText(el, el.textContent, false, 0, lingoRevealOptions);
   }
 }
 window.setSelectable = function(value) {
@@ -92,7 +96,7 @@ window.setText = function(text, expectedVersion, animate) {
     if (el.value !== text) el.value = text;
   } else if (el.textContent !== text) {
     if (animate && shown) {
-      lingoRevealText(el, text, text.startsWith(el.textContent), 0);
+      lingoRevealText(el, text, text.startsWith(el.textContent), 0, lingoRevealOptions);
     } else {
       el.textContent = text;
       revealPending = animate === true;

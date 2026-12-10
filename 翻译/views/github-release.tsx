@@ -37,31 +37,6 @@ import { loadPreferences } from "../core/preferences"
 type TranslationState = "idle" | "loading" | "done" | "error"
 type ViewMode = "translated" | "original"
 
-function closeButtonStyle(): any {
-  return {
-    foregroundStyle: { light: "#000000", dark: "#FFFFFF" } as any,
-    background: {
-      style: { light: "rgba(142, 142, 147, 0.24)", dark: "rgba(142, 142, 147, 0.32)" },
-      shape: "circle" as const,
-    },
-  }
-}
-
-function FloatingCloseButton(props: { onClose: () => void }) {
-  const style = closeButtonStyle()
-  return (
-    <Button role="close" buttonStyle="plain" action={props.onClose}>
-      <Image
-        systemName="xmark"
-        font={17}
-        foregroundStyle={style.foregroundStyle}
-        frame={{ width: 36, height: 36 }}
-        background={style.background}
-      />
-    </Button>
-  )
-}
-
 /*
   右下角状态胶囊：进入页面的自动翻译不显示（全屏 LoadingView 已有提示，
   见 GitHubReleaseContent 里 manualRunRef 的门控）；只有用户点右下角
@@ -269,6 +244,7 @@ function BottomActions(props: {
   onRetryTranslation: () => void
   onOpenInGitHubApp: () => void
   onCopyLink: () => void
+  onClose: () => void
   shareTapGuardRef: { current: boolean }
 }) {
   const [open, setOpen] = useState(false)
@@ -352,6 +328,15 @@ function BottomActions(props: {
         </ZStack>
       ),
     },
+    // 关闭排在扇形最顶端（分享的上面）：右上角的浮动关闭已移除，
+    // 退页入口一律收进这颗「更多」钮里，尺寸与其余入口完全一致。
+    {
+      render: (transition) => (
+        <Button key="close" buttonStyle="plain" transition={transition} action={() => closeThen(props.onClose)}>
+          {actionCircle("xmark", "Close")}
+        </Button>
+      ),
+    },
   ]
 
   const count = items.length
@@ -368,9 +353,8 @@ function BottomActions(props: {
         action={toggle}
         accessibilityLabel={open ? "收起操作" : "更多操作"}
       >
-        {open
-          ? actionCircle("xmark", "收起操作")
-          : actionCircleShell(<MoreGlyph />, "更多操作")}
+        {/* xmark 现在是扇形顶端的关闭入口，入口展开后保持四圈一框，只切无障碍标签。 */}
+        {actionCircleShell(<MoreGlyph />, open ? "收起操作" : "更多操作")}
       </Button>
     </VStack>
   )
@@ -763,16 +747,15 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
             onRetryTranslation={retryTranslation}
             onOpenInGitHubApp={openInGitHubApp}
             onCopyLink={copyLink}
+            onClose={props.onClose}
             shareTapGuardRef={shareTapGuardRef}
           />
-        ) : null}
-      </VStack>
-
-      <VStack
-        frame={{ maxWidth: "infinity", maxHeight: "infinity", alignment: "topTrailing" as any }}
-        padding={{ top: 12, trailing: 16 }}
-      >
-        <FloatingCloseButton onClose={props.onClose} />
+        ) : (
+          // 加载/错误态还没有扇形菜单，用一颗同规格叉号兜底，避免卡在加载页出不去。
+          <Button buttonStyle="plain" action={props.onClose}>
+            {actionCircle("xmark", "Close")}
+          </Button>
+        )}
       </VStack>
     </ZStack>
   )

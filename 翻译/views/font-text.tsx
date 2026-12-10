@@ -61,7 +61,7 @@ function sweepStaleFontPages(): void {
 sweepStaleFontPages()
 
 // fontTextHTML 的 HTML/CSS/JS 改动后必须递增，否则会继续复用旧共享页面。
-const FONT_PAGE_VERSION = 4
+const FONT_PAGE_VERSION = 6
 const fontPages = new Map<string, Promise<string>>()
 
 function pageHash(value: string): string {

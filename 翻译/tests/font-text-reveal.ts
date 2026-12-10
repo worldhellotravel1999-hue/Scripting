@@ -52,6 +52,27 @@ async function run() {
     assert(reveal.text === "已有译文新增文字", "font text reveal changed the final translation text")
     assert(reveal.count > 0 && reveal.css, "font text page did not render production reveal runs and CSS")
     assert(reveal.delays.every((delay: number, index: number) => Number.isFinite(delay) && (index === 0 || delay > reveal.delays[index - 1])), "font reveal runs are not staggered")
+
+    // 长译文必须整段一次到位：长文本逐字拆帧会在每个流式进度上重建几十个
+    // span 并重排整篇，正是 App Store 长说明「瀑布式」卡顿的来源。
+    const longText = "长".repeat(420)
+    const plain = await controller.evaluateJavaScript<any>(`
+      window.setText(${JSON.stringify(longText)}, 0, true);
+      var el = document.getElementById('text');
+      var runs = Array.from(el.querySelectorAll('.lingo-text-reveal'));
+      return {
+        text: el.textContent === ${JSON.stringify(longText)},
+        count: runs.length,
+        delay: runs.length ? parseFloat(runs[0].style.getPropertyValue('--lingo-delay')) : -1,
+        runText: runs.length ? runs[0].textContent.length : -1,
+        animation: runs.length ? runs[0].style.animation : ''
+      };
+    `)
+    assert(plain.text, "long translation did not reach the page intact")
+    assert(plain.count === 1, `long translation still split into ${plain.count} animated runs`)
+    assert(plain.delay === 0 && plain.runText === longText.length, "long translation was not revealed as one plain fade")
+    // 长文本只能用 opacity 动画：带 top 位移的关键帧会让几千字的块逐帧重排。
+    assert(plain.animation.includes("lingo-text-fade") && !plain.animation.includes("lingo-text-in"), `long translation used a layout-shifting reveal: ${plain.animation}`)
     console.log("PASS: imported-font WebView incremental text reveal")
   } finally {
     controller.dispose()
