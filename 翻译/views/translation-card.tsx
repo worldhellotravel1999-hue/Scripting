@@ -97,6 +97,8 @@ type TranslationCardProps = {
   revealTranslation?: boolean
   /** 变化时强制重新翻译（刷新按钮用），即使内容相同。 */
   translationToken?: number
+  /** "system" 只走系统 Translation，不参与谷歌竞速（系统翻译扩展用）。 */
+  engineMode?: "race" | "system"
   allowsReplacement?: boolean
   /** 系统 Translation UI：面板传入后，readOnly 卡的长按唤起面板自绘小菜单（系统菜单按压时会缩小界面）。 */
   onMenuRequest?: (request: CardMenuRequest) => void
@@ -344,7 +346,8 @@ export function TranslationCard(props: TranslationCardProps) {
   const readOnly = !!props.readOnly
   const compact = !!props.compact
   const translationOnly = !!props.translationOnly
-  // Google's fast path races the native System Translate fallback in core/translate.
+  // core/translate picks engines per card: Google+System race by default,
+  // system-only when the system Translate sheet passes engineMode="system".
   const autoTranslate = props.autoTranslate === true
   const translationEnabled = props.translationEnabled !== false
   const normalizedTargets = targetCodes(props.targetLanguages)
@@ -474,7 +477,8 @@ export function TranslationCard(props: TranslationCardProps) {
     }))
 
     // Targets run serially (native Translation sessions are not reliably
-    // re-entrant); each target still uses core/translate's Google/System race.
+    // re-entrant); each target uses core/translate with this card's engine mode
+    // (default Google/System race, system-only for the system Translate sheet).
     const translateOne = async (languageCode: string) => {
       if (sourceLanguage !== "auto" && sourceLanguage === languageCode) {
         return {
@@ -489,6 +493,7 @@ export function TranslationCard(props: TranslationCardProps) {
           sourceLanguageCode: sourceLanguage,
           targetLanguageCode: languageCode,
           translationHost,
+          engineMode: props.engineMode,
           priority: props.priority,
           preferSequential: props.preferSequential,
           stabilizeAutoSource: props.stabilizeAutoSource,

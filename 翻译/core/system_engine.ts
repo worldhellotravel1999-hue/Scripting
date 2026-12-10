@@ -5,29 +5,44 @@ type SystemRequestWaiter = {
   priority: number
   order: number
 }
-const SYSTEM_REQUEST_WAITERS: SystemRequestWaiter[] = []
-const SYSTEM_REQUEST_CONCURRENCY = 1
+
+type RequestSlotState = {
+  active: number
+  waiters: SystemRequestWaiter[]
+}
+
+/**
+ * 宿主 Translation 会话不能重入，全局仍然只放行 1 条；
+ * 已安装语言的 translateInstalledBatch 不依赖宿主 UI，实测可安全并发，
+ * 给系统翻译扩展开 2 条通道做分片流水线。其他管线不走这个通道。
+ */
+const HOST_REQUEST_SLOTS: RequestSlotState = { active: 0, waiters: [] }
+const INSTALLED_REQUEST_SLOTS: RequestSlotState = { active: 0, waiters: [] }
+const HOST_REQUEST_CONCURRENCY = 1
+const INSTALLED_REQUEST_CONCURRENCY = 2
 const SYSTEM_WAIT_TIMEOUT_MS = 120_000
-let systemRequestActiveCount = 0
 let systemRequestOrder = 0
 
-function wakeNextSystemRequest() {
-  if (systemRequestActiveCount >= SYSTEM_REQUEST_CONCURRENCY || SYSTEM_REQUEST_WAITERS.length === 0) return
+function wakeNextRequest(state: RequestSlotState, concurrency: number) {
+  if (state.active >= concurrency || state.waiters.length === 0) return
   let nextIndex = 0
-  for (let index = 1; index < SYSTEM_REQUEST_WAITERS.length; index += 1) {
-    const current = SYSTEM_REQUEST_WAITERS[index]
-    const next = SYSTEM_REQUEST_WAITERS[nextIndex]
+  for (let index = 1; index < state.waiters.length; index += 1) {
+    const current = state.waiters[index]
+    const next = state.waiters[nextIndex]
     if (current.priority > next.priority
       || (current.priority === next.priority && current.order < next.order)) {
       nextIndex = index
     }
   }
-  const next = SYSTEM_REQUEST_WAITERS.splice(nextIndex, 1)[0]
+  const next = state.waiters.splice(nextIndex, 1)[0]
   next?.wake()
 }
 
 /** Terminal for this attempt: retrying would queue behind the same native call. */
 export class SystemTranslationWaitError extends Error {}
+
+/** 已安装语言路径不可用（未下载/系统过旧）：调用方应立即回退宿主 Translation。 */
+export class InstalledTranslationUnavailableError extends Error {}
 
 function observeSystemRequest<T>(task: Promise<T>, isCancelled?: () => boolean): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -73,8 +88,14 @@ function resolveSystemLanguageCode(code: string | undefined) {
   return code
 }
 
-async function withSystemRequestSlot<T>(work: () => Promise<T>, isCancelled?: () => boolean, priority = 0): Promise<T> {
-  while (systemRequestActiveCount >= SYSTEM_REQUEST_CONCURRENCY) {
+async function withRequestSlot<T>(
+  state: RequestSlotState,
+  concurrency: number,
+  work: () => Promise<T>,
+  isCancelled?: () => boolean,
+  priority = 0,
+): Promise<T> {
+  while (state.active >= concurrency) {
     if (isCancelled?.()) throw new Error("翻译任务已取消。")
     let wake: () => void = () => {}
     const waiter: SystemRequestWaiter = {
@@ -84,7 +105,7 @@ async function withSystemRequestSlot<T>(work: () => Promise<T>, isCancelled?: ()
     }
     const waiting = new Promise<void>((resolve) => {
       wake = resolve
-      SYSTEM_REQUEST_WAITERS.push(waiter)
+      state.waiters.push(waiter)
     })
     let waitFailed = false
     try {
@@ -93,25 +114,25 @@ async function withSystemRequestSlot<T>(work: () => Promise<T>, isCancelled?: ()
       waitFailed = true
       throw error
     } finally {
-      const index = SYSTEM_REQUEST_WAITERS.indexOf(waiter)
-      if (index >= 0) SYSTEM_REQUEST_WAITERS.splice(index, 1)
-      if (waitFailed && systemRequestActiveCount < SYSTEM_REQUEST_CONCURRENCY) {
-        wakeNextSystemRequest()
+      const index = state.waiters.indexOf(waiter)
+      if (index >= 0) state.waiters.splice(index, 1)
+      if (waitFailed && state.active < concurrency) {
+        wakeNextRequest(state, concurrency)
       }
     }
   }
   if (isCancelled?.()) {
     // This waiter consumed a wake-up without taking the free slot. Pass it on.
-    wakeNextSystemRequest()
+    wakeNextRequest(state, concurrency)
     throw new Error("翻译任务已取消。")
   }
-  systemRequestActiveCount += 1
+  state.active += 1
   let slotReleased = false
   const releaseSlot = () => {
     if (slotReleased) return
     slotReleased = true
-    systemRequestActiveCount = Math.max(0, systemRequestActiveCount - 1)
-    wakeNextSystemRequest()
+    state.active = Math.max(0, state.active - 1)
+    wakeNextRequest(state, concurrency)
   }
   // Native Translation cannot be cancelled. Keep the slot until it actually
   // settles: an observer timeout must not let another native call overlap it.
@@ -123,6 +144,14 @@ async function withSystemRequestSlot<T>(work: () => Promise<T>, isCancelled?: ()
     }
   })()
   return await observeSystemRequest(nativeTask, isCancelled)
+}
+
+function withSystemRequestSlot<T>(work: () => Promise<T>, isCancelled?: () => boolean, priority = 0): Promise<T> {
+  return withRequestSlot(HOST_REQUEST_SLOTS, HOST_REQUEST_CONCURRENCY, work, isCancelled, priority)
+}
+
+function withInstalledRequestSlot<T>(work: () => Promise<T>, isCancelled?: () => boolean, priority = 0): Promise<T> {
+  return withRequestSlot(INSTALLED_REQUEST_SLOTS, INSTALLED_REQUEST_CONCURRENCY, work, isCancelled, priority)
 }
 
 export function createSystemTranslationEngine(translationHost?: Translation) {
@@ -169,6 +198,54 @@ export function createSystemTranslationEngine(translationHost?: Translation) {
           texts: sourceTexts,
           ...options,
         })
+        if (!Array.isArray(translated) || translated.length !== sourceTexts.length) {
+          throw new Error("系统批量翻译没有返回完整译文。")
+        }
+        const values = translated.map((item) => String(item || "").trim())
+        if (values.some((item) => !item)) {
+          throw new Error("系统批量翻译返回了空译文。")
+        }
+        const translatedText = values.join("").trim()
+        if (!translatedText) throw new Error("系统翻译没有返回可用译文。")
+        return { translatedText }
+      }, request.isCancelled, request.priority)
+    },
+
+    /**
+     * 已安装语言的无 UI 批量（iOS 26+/macOS 26+）：不需要 translationHost，
+     * 也不会在界面外弹出语言下载提示。语言未安装/系统过旧时抛出
+     * InstalledTranslationUnavailableError，由调用方回退宿主 translateBatch。
+     */
+    async translateInstalledBatch(request: TranslationRequest, texts: string[]): Promise<TranslationResult> {
+      const sourceTexts = texts.map((item) => String(item || "")).filter((item) => item.length > 0)
+      if (!sourceTexts.length) throw new Error("请提供需要翻译的原文。")
+
+      return await withInstalledRequestSlot(async () => {
+        const options = languageOptions(request)
+        if (!options.source) {
+          throw new InstalledTranslationUnavailableError("已安装语言翻译需要明确的原文语言。")
+        }
+        if (options.source === options.target) {
+          return { translatedText: sourceTexts.join("") }
+        }
+        const translator = translationHost || Translation.shared
+        const installed = (translator as any).translateInstalledBatch
+        if (typeof installed !== "function") {
+          throw new InstalledTranslationUnavailableError("当前系统不支持已安装语言翻译。")
+        }
+        let translated: unknown
+        try {
+          translated = await installed.call(translator, {
+            texts: sourceTexts,
+            source: options.source,
+            target: options.target,
+          })
+        } catch (error) {
+          if (error instanceof SystemTranslationWaitError) throw error
+          throw new InstalledTranslationUnavailableError(
+            error instanceof Error ? error.message : "已安装语言翻译不可用。",
+          )
+        }
         if (!Array.isArray(translated) || translated.length !== sourceTexts.length) {
           throw new Error("系统批量翻译没有返回完整译文。")
         }

@@ -97,6 +97,7 @@ export function TranslationPanel(props: {
             autoTranslate
             translationFirst
             allowsReplacement={props.allowsReplacement}
+            engineMode="system"
             translationHost={translationHost}
             onMenuRequest={setMenu}
             onSourceLanguageDetected={(languageCode) => {

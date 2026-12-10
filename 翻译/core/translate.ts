@@ -2,13 +2,18 @@ import { AbortController, type AbortSignal } from "scripting"
 import type { TranslationRequest } from "./types"
 import { loadPreferences } from "./preferences"
 import { detectedAutoSourceLanguage, stableAutoSource } from "./source-language"
-import { createSystemTranslationEngine, SystemTranslationWaitError } from "./system_engine"
+import {
+  createSystemTranslationEngine,
+  InstalledTranslationUnavailableError,
+  SystemTranslationWaitError,
+} from "./system_engine"
 import {
   GOOGLE_CHUNK_LENGTH,
   isGoogleEngineAvailable,
   markGoogleEngineBlocked,
   translateGoogleChunk,
 } from "./google_engine"
+import { readSystemTranslationCache, writeSystemTranslationCache } from "./system-cache"
 
 const SYSTEM_CHUNK_LENGTH = 900
 const MAX_BATCH_PARTS = 4
@@ -52,6 +57,15 @@ export type TranslateTextOptions = {
   stabilizeAutoSource?: boolean
   /** 系统 Translate 页面中，即使旧源语言选错，也按当前输入纠正。 */
   autoCorrectSourceLanguage?: boolean
+  /**
+   * 引擎选择：默认 "race"（谷歌快路径与系统 Translation 并行竞速）；
+   * "system" 只走系统 Translation，完全不请求谷歌（系统翻译扩展用）。
+   */
+  engineMode?: "race" | "system"
+  /** 系统扩展：优先走已安装语言的无 UI 翻译，失败回退宿主 Translation。 */
+  preferInstalled?: boolean
+  /** 预热：只允许已安装语言路径，失败直接结束，不在界面外触发下载提示。 */
+  installedOnly?: boolean
   /** 自动识别成功后通知界面当前原文语言；不写入持久化偏好。 */
   onSourceLanguageDetected?: (languageCode: string) => void
   onProgress?: (value: string) => void
@@ -117,12 +131,12 @@ function splitTranslationText(text: string, maxLength = SYSTEM_CHUNK_LENGTH) {
   return chunks
 }
 
-function cacheKey(request: TranslationRequest) {
+function cacheKey(request: TranslationRequest, engineTag = "system_translation") {
   return JSON.stringify({
     text: request.sourceText,
     source: request.sourceLanguageCode,
     target: request.targetLanguageCode,
-    engine: "system_translation",
+    engine: engineTag,
   })
 }
 
@@ -353,6 +367,33 @@ function storeCache(key: string, value: string, engine: EngineKind) {
   }
 }
 
+/**
+ * 系统批量执行器：系统翻译扩展优先走「已安装语言」的无 UI 批量，
+ * 语言包未安装/系统过旧时自动回退宿主 Translation（可弹下载提示）。
+ * 其他管线不设置 preferInstalled，行为与旧版完全一致。
+ */
+async function runSystemBatch(
+  request: TranslationRequest,
+  texts: string[],
+  translationHost?: Translation,
+): Promise<string> {
+  const engine = createSystemTranslationEngine(translationHost)
+  if (request.preferInstalled && request.sourceLanguageCode !== "auto") {
+    try {
+      const result = await engine.translateInstalledBatch(request, texts)
+      return normalize(result.translatedText)
+    } catch (error) {
+      throwIfCancelled(request)
+      if (request.installedOnly || error instanceof SystemTranslationWaitError) throw error
+      // 已安装语言失败（最常见：语言包未下载）→ 回退宿主路径。
+    }
+  } else if (request.installedOnly) {
+    throw new InstalledTranslationUnavailableError("已安装语言翻译需要明确的原文语言。")
+  }
+  const result = await engine.translateBatch(request, texts)
+  return normalize(result.translatedText)
+}
+
 async function translateWithRetry(
   request: TranslationRequest,
   translationHost?: Translation,
@@ -386,12 +427,12 @@ async function translatePartWithBatchRetry(
     try {
       // Passing one chunk at a time keeps the native batch request small while
       // retaining the more reliable batch path used by App Store content.
-      const result = await createSystemTranslationEngine(translationHost).translateBatch(
+      const value = await runSystemBatch(
         { ...request, sourceText: part },
         [part],
+        translationHost,
       )
       throwIfCancelled(request)
-      const value = normalize(result.translatedText)
       if (!value) throw new Error("系统批量翻译没有返回可用译文。")
       return value
     } catch (error) {
@@ -415,9 +456,8 @@ async function translateGroupWithBatchRetry(
     throwIfCancelled(request)
     try {
       // 一批最多 MAX_BATCH_PARTS 片，与短文本整篇 batch 同量级，不会卡住原生会话。
-      const result = await createSystemTranslationEngine(translationHost).translateBatch(request, group)
+      const value = await runSystemBatch(request, group, translationHost)
       throwIfCancelled(request)
-      const value = normalize(result.translatedText)
       if (!value) throw new Error("系统批量翻译没有返回可用译文。")
       return value
     } catch (error) {
@@ -432,6 +472,127 @@ async function translateGroupWithBatchRetry(
 }
 
 /**
+ * 单片系统翻译：批量 → 单条 → 对半递归，均保留 SystemTranslationWaitError
+ * 的终态语义。长文本串行路径与分布式分片共用。
+ */
+async function translatePartWithFallback(
+  request: TranslationRequest,
+  part: string,
+  translationHost?: Translation,
+): Promise<string> {
+  try {
+    return await translatePartWithBatchRetry({ ...request, sourceText: part }, part, translationHost)
+  } catch (batchError) {
+    throwIfCancelled(request)
+    if (batchError instanceof SystemTranslationWaitError) throw batchError
+    try {
+      const result = await translateWithRetry(
+        { ...request, sourceText: part },
+        translationHost,
+      )
+      throwIfCancelled(request)
+      const value = normalize(result.translatedText)
+      if (!value) throw new Error("系统翻译没有返回可用译文。")
+      return value
+    } catch (singleError) {
+      throwIfCancelled(request)
+      if (singleError instanceof SystemTranslationWaitError) throw singleError
+      // A failed chunk can still be recovered by recursively reducing its
+      // size. Progress is reported only by the outer loop so recursive
+      // retries never duplicate already-rendered text.
+      if (part.length > 300) {
+        const halves = splitTranslationText(part, Math.ceil(part.length / 2))
+        if (halves.length > 1) {
+          const values: string[] = []
+          for (const half of halves) values.push(await translatePartWithFallback(request, half, translationHost))
+          return values.join("")
+        }
+      }
+      throw singleError || batchError
+    }
+  }
+}
+
+const SYSTEM_DISTRIBUTED_LANES = 2
+
+/**
+ * 系统翻译扩展的分布式分片：
+ * - 长文本按 ~900 字切块，2 条通道流水提交，块完成即按顺序回填并回报进度；
+ * - 每块优先 translateInstalledBatch（无宿主 UI、可并发），失败/语言包未安装
+ *   自动回退宿主 Translation；
+ * - 只回报连续前缀，乱序完成的块不会让界面闪回。
+ * 其他管线不进入本函数。
+ */
+async function runDistributedSystemEngine(
+  request: TranslationRequest,
+  parts: string[],
+  translationHost?: Translation,
+  onProgress?: (value: string) => void,
+): Promise<string> {
+  throwIfCancelled(request)
+  const results = new Array<string>(parts.length).fill("")
+  let nextIndex = 0
+  let fatal: unknown
+  let stopped = false
+  let installedAvailable = request.preferInstalled === true && request.sourceLanguageCode !== "auto"
+  const lanes = Math.min(SYSTEM_DISTRIBUTED_LANES, parts.length)
+
+  const reportProgress = () => {
+    let end = 0
+    while (end < parts.length && results[end]) end += 1
+    if (end > 0) {
+      try { onProgress?.(results.slice(0, end).join("")) } catch {}
+    }
+  }
+
+  const translatePart = async (part: string): Promise<string> => {
+    if (installedAvailable) {
+      try {
+        const result = await createSystemTranslationEngine(translationHost)
+          .translateInstalledBatch({ ...request, sourceText: part }, [part])
+        return normalize(result.translatedText)
+      } catch (error) {
+        throwIfCancelled(request)
+        if (request.installedOnly || error instanceof SystemTranslationWaitError) throw error
+        // 语言包未安装/系统不支持：本进程后续块直接走宿主，避免每块白试一次。
+        installedAvailable = false
+      }
+    }
+    return await translatePartWithFallback(
+      { ...request, sourceText: part, preferInstalled: false },
+      part,
+      translationHost,
+    )
+  }
+
+  const worker = async () => {
+    while (!stopped) {
+      throwIfCancelled(request)
+      const index = nextIndex
+      nextIndex += 1
+      if (index >= parts.length) return
+      try {
+        const value = await translatePart(parts[index])
+        throwIfCancelled(request)
+        results[index] = value
+        reportProgress()
+      } catch (error) {
+        stopped = true
+        fatal = error
+        return
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: lanes }, () => worker()))
+  throwIfCancelled(request)
+  if (fatal !== undefined) throw fatal
+  const combined = results.join("").trim()
+  if (!combined) throw new Error("系统翻译没有返回可用译文。")
+  return combined
+}
+
+/**
  * 系统引擎整篇翻译（纯执行器）：缓存与在途共享已上移到 translateText 的竞速
  * 编排层，这里只负责分片、整篇 batch 快路径与分组/逐片回退。与谷歌快路径
  * 短文本可与谷歌并行；长文本仅在谷歌失败后启动原生 Translation。
@@ -443,6 +604,9 @@ async function runSystemEngine(
 ) {
   throwIfCancelled(request)
   const parts = splitTranslationText(request.sourceText)
+  if (request.preferInstalled && request.sourceLanguageCode !== "auto" && parts.length > 1) {
+    return await runDistributedSystemEngine(request, parts, translationHost, onProgress)
+  }
   const useSequential = parts.length > 1 && (
     request.preferSequential === true || request.sourceText.length > SYSTEM_CHUNK_LENGTH
   )
@@ -453,9 +617,8 @@ async function runSystemEngine(
       for (let attempt = 0; attempt < 2; attempt += 1) {
         throwIfCancelled(request)
         try {
-          const result = await createSystemTranslationEngine(translationHost).translateBatch(request, parts)
+          const value = await runSystemBatch(request, parts, translationHost)
           throwIfCancelled(request)
-          const value = normalize(result.translatedText)
           if (!value) throw new Error("系统批量翻译没有返回可用译文。")
           return value
         } catch (error) {
@@ -473,40 +636,6 @@ async function runSystemEngine(
     try {
       throwIfCancelled(request)
       const translated: string[] = []
-      const translatePart = async (part: string): Promise<string> => {
-        try {
-          return await translatePartWithBatchRetry(request, part, translationHost)
-        } catch (batchError) {
-          throwIfCancelled(request)
-          if (batchError instanceof SystemTranslationWaitError) throw batchError
-          try {
-            const result = await translateWithRetry(
-              { ...request, sourceText: part },
-              translationHost,
-            )
-            throwIfCancelled(request)
-            const value = normalize(result.translatedText)
-            if (!value) throw new Error("系统翻译没有返回可用译文。")
-            return value
-          } catch (singleError) {
-            throwIfCancelled(request)
-            if (singleError instanceof SystemTranslationWaitError) throw singleError
-            // A failed chunk can still be recovered by recursively reducing its
-            // size. Progress is reported only by the outer loop so recursive
-            // retries never duplicate already-rendered text.
-            if (part.length > 300) {
-              const halves = splitTranslationText(part, Math.ceil(part.length / 2))
-              if (halves.length > 1) {
-                const values: string[] = []
-                for (const half of halves) values.push(await translatePart(half))
-                return values.join("")
-              }
-            }
-            throw singleError || batchError
-          }
-        }
-      }
-
       const groupSize = useSequential ? 1 : MAX_BATCH_PARTS
       const groups: string[][] = []
       for (let index = 0; index < parts.length; index += groupSize) {
@@ -523,7 +652,7 @@ async function runSystemEngine(
           // 该批整体失败：逐片回退（含对半重试），尽量保住已完成内容。
           for (const part of group) {
             throwIfCancelled(request)
-            translated.push(await translatePart(part))
+            translated.push(await translatePartWithFallback(request, part, translationHost))
             onProgress?.(translated.join(""))
           }
         }
@@ -577,6 +706,8 @@ export async function translateText(text: string, options: TranslateTextOptions 
     targetLanguageCode,
     priority: options.priority,
     preferSequential: options.preferSequential ?? sourceText.length > SYSTEM_CHUNK_LENGTH,
+    preferInstalled: options.engineMode === "system" || options.preferInstalled === true,
+    installedOnly: options.installedOnly === true,
     isCancelled: options.isCancelled,
   }
 
@@ -586,7 +717,9 @@ export async function translateText(text: string, options: TranslateTextOptions 
     return sourceText
   }
 
-  const key = cacheKey(request)
+  // 纯系统模式的缓存独立命名，避免复用谷歌快路径写入的译文。
+  const systemOnly = options.engineMode === "system"
+  const key = cacheKey(request, systemOnly ? "system_only" : "system_translation")
   const cached = cache.get(key)
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
     options.onProgress?.(cached.value)
@@ -594,13 +727,29 @@ export async function translateText(text: string, options: TranslateTextOptions 
     return cached.value
   }
 
-  // 双引擎并行竞速（快时≈谷歌耗时，慢时系统从 0ms 起跑不再叠加等待）；
-  // 谷歌冷却期（网络不通/被墙）内竞速自动退化为纯系统引擎。
+  // 系统扩展的跨进程缓存：同一段原文重复打开时直接命中，不再冷启动模型。
+  if (systemOnly) {
+    const persisted = readSystemTranslationCache(
+      request.sourceText,
+      request.sourceLanguageCode,
+      request.targetLanguageCode,
+    )
+    if (persisted) {
+      storeCache(key, persisted, "system")
+      options.onProgress?.(persisted)
+      reportEngine(options, startedAt, "system")
+      return persisted
+    }
+  }
+
+  // 默认双引擎并行竞速（快时≈谷歌耗时，慢时系统从 0ms 起跑不再叠加等待），
+  // 谷歌冷却期（网络不通/被墙）内竞速自动退化为纯系统引擎；
+  // systemOnly 则直接走系统 Translation，任何阶段都不请求谷歌。
   const pending = inFlight.get(key)
   if (pending) {
     // 在途任务只可能由不可取消调用方登记（预热/其他卡片），可安全等待；
-    // 共享任务失败（双引擎均败或预热谷歌单引擎失败）时继续本地竞速——
-    // 谷歌失败已标记冷却，本地竞速此时等价于系统单跑。
+    // 共享任务失败（双引擎均败或预热谷歌单引擎失败）时继续本地执行——
+    // 谷歌失败已标记冷却，默认路径此时等价于系统单跑。
     try {
       const result = await pending
       throwIfCancelled(request)
@@ -615,8 +764,22 @@ export async function translateText(text: string, options: TranslateTextOptions 
   // 可取消调用方不登记在途（避免自己取消时拒绝别人的共享请求），
   // 但仍可安全等待上面不可取消调用方登记的任务。
   const shareInFlight = !request.isCancelled
-  const task = runEngineRace(request, options).then((result) => {
+  const translationTask = systemOnly
+    ? runSystemEngine(request, options.translationHost, (value) => {
+      // 与竞速路径的进度语义一致：回调异常不能打断原生翻译。
+      try { options.onProgress?.(value) } catch {}
+    }).then((value): RaceResult => ({ value, engine: "system" }))
+    : runEngineRace(request, options)
+  const task = translationTask.then((result) => {
     storeCache(key, result.value, result.engine)
+    if (systemOnly) {
+      writeSystemTranslationCache(
+        request.sourceText,
+        request.sourceLanguageCode,
+        request.targetLanguageCode,
+        result.value,
+      )
+    }
     return result
   })
   if (shareInFlight) inFlight.set(key, task)
@@ -1094,5 +1257,56 @@ export function prewarmGoogleTranslation(
       if (inFlight.get(key) === task) inFlight.delete(key)
     }
     task.then(cleanup, cleanup)
+  } catch {}
+}
+
+/**
+ * 系统翻译界面专用：与扩展冷启动/面板呈现重叠，预热首条纯系统译文。
+ * 只走 translateInstalledBatch（已安装语言、无宿主 UI），不会在界面外
+ * 弹语言下载提示；语言包没装时静默失败，卡片随后走宿主 Translation。
+ * 长文本不预热：卡片会分片并逐段显示，整篇预热反而推迟首屏进度。
+ */
+export function prewarmSystemTranslation(
+  text: string,
+  options: {
+    sourceLanguageCode?: string
+    targetLanguageCode?: string
+    autoCorrectSourceLanguage?: boolean
+  } = {},
+) {
+  try {
+    const sourceText = normalize(text)
+    if (!sourceText) return
+    const preferences = loadPreferences()
+    const selectedSource = options.sourceLanguageCode ?? preferences.defaultSourceLanguageCode
+    const targetLanguageCode = options.targetLanguageCode ?? preferences.defaultTargetLanguageCode
+
+    if (sourceText.length <= SYSTEM_CHUNK_LENGTH) {
+      void translateText(sourceText, {
+        sourceLanguageCode: selectedSource,
+        targetLanguageCode,
+        autoCorrectSourceLanguage: options.autoCorrectSourceLanguage,
+        engineMode: "system",
+        installedOnly: true,
+      }).catch(() => {})
+      return
+    }
+
+    // 长文本不预热整篇（会推迟分片进度），只用一个短样本把模型/语言包唤醒，
+    // 让卡片的第一片不用再等冷启动。
+    const sourceLanguageCode = selectedSource === "auto"
+      ? detectedAutoSourceLanguage(sourceText)
+      : selectedSource
+    if (!sourceLanguageCode || sourceLanguageCode === "auto") return
+    void createSystemTranslationEngine()
+      .translateInstalledBatch(
+        {
+          sourceText: "Hello",
+          sourceLanguageCode,
+          targetLanguageCode,
+        },
+        ["Hello"],
+      )
+      .catch(() => {})
   } catch {}
 }

@@ -1,6 +1,7 @@
 import {
   Button,
   Circle,
+  Ellipse,
   Group,
   HStack,
   Image,
@@ -161,16 +162,66 @@ function ZoomableImage(props: {
 
 /**
  * 右下角浮动区（钉在页面角，图片滚动不影响）：同一位置叠两个状态——
- * - 加载中：转圈圆钮（与完成态同形同色，避免加载→完成跳形）；
- * - 完成：原图/译图切换钮——**黑色浅透圆形**（与主界面右上角同图标，
- *   浅色深色自适应半透黑底 + 细描边）；点击时图标弹一下；复制瞬间按钮
- *   缩放消失，原位弹出「Copied」（透明底纯文字，尺寸不变），1.4s 后弹回。
+ * - 加载中：转圈圆钮（半透黑底 + 细描边）；
+ * - 完成：**单颗圆形按钮**——面上是地球仪 + 文A 双语字标（最通用的双语 / 翻译符号），
+ *   文字就在按钮里面；点一下切原文图 / 译文图，并有按压缩放 + 触感。
+ *   历史：`circle.grid.2x2`（无含义）→ 系统 `translate`（太大众）→ 自绘双卡（不好看）
+ *   → 文A字标 → 地球仪+文A → 现在的地球仪+模式文字。
+ *   复制瞬间按钮缩放消失，原位弹出「Copied」（透明底纯文字，尺寸不变），1.4s 后弹回。
  * 特效用 Transition.scale + opacity（bouncy 弹簧），按钮/提示互斥出现。
  */
 /** 圆钮直径与浅透黑底（浅色深色同一配方，压在图片上都可读）。 */
 const FLOAT_BUTTON_SIZE = 40
 const FLOAT_BUTTON_FILL: any = { light: "rgba(30,30,32,0.55)", dark: "rgba(30,30,32,0.55)" }
+/** 按下瞬间的底色：更亮、更实，配合缩水一起把「按下去」放大。 */
+const PRESSED_BUTTON_FILL: any = { light: "rgba(62,62,66,0.82)", dark: "rgba(62,62,66,0.82)" }
 const FLOAT_BUTTON_STROKE: any = { light: "rgba(255,255,255,0.22)", dark: "rgba(255,255,255,0.16)" }
+
+/*
+  按钮面：地球仪 + 文A 双语字标（最通用的双语 / 翻译符号）。
+
+  地球仪用「外圈 + 经线 + 赤道」三笔搭出来，压在字标后面；字标是「文」大、亮，
+  「A」小一号、略透，基线对齐。外圈直径 34：离按钮边 3pt，不顶边。
+*/
+const GLOBE_SIZE = 34
+
+function GlobeBilingualMark(): any {
+  return (
+    <ZStack frame={{ width: GLOBE_SIZE, height: GLOBE_SIZE }}>
+      <Circle
+        stroke={{ shapeStyle: "rgba(255,255,255,0.75)", strokeStyle: { lineWidth: 1.1 } }}
+        frame={{ width: GLOBE_SIZE, height: GLOBE_SIZE }}
+      />
+      <Ellipse
+        stroke={{ shapeStyle: "rgba(255,255,255,0.48)", strokeStyle: { lineWidth: 1 } }}
+        frame={{ width: GLOBE_SIZE * 0.42, height: GLOBE_SIZE }}
+      />
+      <Rectangle fill="rgba(255,255,255,0.42)" frame={{ width: GLOBE_SIZE * 0.90, height: 1 }} />
+      <BilingualMark />
+    </ZStack>
+  )
+}
+
+function BilingualMark(): any {
+  return (
+    <HStack spacing={1.5} alignment="lastTextBaseline">
+      <Text
+        font={17}
+        fontWeight="bold"
+        foregroundStyle="white"
+        lineLimit={1}
+        textSelection={false}
+      >{"文"}</Text>
+      <Text
+        font={12.5}
+        fontWeight="semibold"
+        foregroundStyle="rgba(255,255,255,0.80)"
+        lineLimit={1}
+        textSelection={false}
+      >{"A"}</Text>
+    </HStack>
+  )
+}
 
 function FloatingCorner(props: {
   status: "loading" | "done" | "error"
@@ -179,6 +230,13 @@ function FloatingCorner(props: {
   showToast: boolean
   onToggleOriginal: () => void
 }) {
+  // 点击后的按压缩放：Button 本身拿不到「按下」态，点完主动播一次 0.84 → 1
+  // 的弹簧回弹，配 plain 的按压变暗 + 触感反馈，手感像真的按了下去。
+  const [pressed, setPressed] = useState(false)
+  const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (pressTimer.current) clearTimeout(pressTimer.current)
+  }, [])
   const pop = Transition.scale(0.3).combined(Transition.opacity())
     .animation(Animation.bouncy({ duration: 0.35, extraBounce: 0.18 }))
   if (props.status === "loading") {
@@ -209,27 +267,35 @@ function FloatingCorner(props: {
         </ZStack>
       ) : (
         <ZStack
-          key="pill"
+          key="button"
           frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }}
+          scaleEffect={pressed ? 0.84 : 1}
+          animation={{ animation: Animation.spring({ response: 0.22, dampingFraction: 0.55 }), value: pressed }}
+          sensoryFeedback={{ trigger: props.showOriginal, feedback: "impactSoft" }}
           transition={pop}
         >
-          <Circle fill={FLOAT_BUTTON_FILL} frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }} />
+          <Circle fill={pressed ? PRESSED_BUTTON_FILL : FLOAT_BUTTON_FILL} frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }} />
           <Circle stroke={{ shapeStyle: FLOAT_BUTTON_STROKE, strokeStyle: { lineWidth: 0.5 } }} frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }} />
-          {/* Button 必须擑满整个圆形（之前只包图标 ~20pt，圆内其余点击全落空
+          {/* Button 必须占满整个圆形（之前只包图标 ~20pt，圆内其余点击全落空
               —— 用户感受就是「点好几次才有用」）。contentShape 保证整个
               圆形区域都算按钮命中区。 */}
-          <Button buttonStyle="borderless" action={props.onToggleOriginal}>
+          <Button
+            buttonStyle="plain"
+            action={() => {
+              props.onToggleOriginal()
+              // 点完立刻播一次按压缩放：160ms 后弹回，弹簧手感。
+              setPressed(true)
+              if (pressTimer.current) clearTimeout(pressTimer.current)
+              pressTimer.current = safeTimeout(() => setPressed(false), 160)
+            }}
+            accessibilityLabel={props.showOriginal ? "当前显示原文，点按查看译文" : "当前显示译文，点按查看原文"}
+            accessibilityHint="在原文图和译文图之间切换"
+          >
             <ZStack
               frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }}
               contentShape="circle"
             >
-              <Image
-                systemName="circle.grid.2x2"
-                font="body"
-                foregroundStyle="white"
-                contentTransition="symbolEffect"
-                symbolEffect={{ effect: "bounce", value: props.showOriginal }}
-              />
+              <GlobeBilingualMark />
             </ZStack>
           </Button>
         </ZStack>
@@ -252,7 +318,8 @@ type ScreenTranslationResultProps = {
  * 再 present，扩展会长时间无响应；正确做法是「不 await 地先开工 + 立即 present」，
  * 既保住首帧，又不把 present / 首帧挂载的时间白白串在管线前面。
  *
- * 完成态：整页只渲染译文覆盖图，右下角一个「原图」切换钮（下滑关闭）。
+ * 完成态：整页只渲染译文覆盖图，右下角一颗「地球仪 + 文A」双语字标钮（下滑关闭）；
+ * 点一下切原图 / 译文图（按压缩放 + 触感），不单独飘「原文 / 译文」字样。
  * 无按钮的交互：
  * - 双手捏合放大/缩小图片（回捏复位，放大后滚动查看）；
  * - 点 OCR 行直接复制该行译文；
@@ -318,7 +385,7 @@ export function ScreenTranslationResult(props: ScreenTranslationResultProps) {
   const validImage = isValidImage(props.image)
   const displayedImage = showOriginal ? props.image : (coverImage ?? props.image)
 
-  // 右下角浮动区：加载转圈 / 原图切换钮 / Copied 提示同位互换，
+  // 右下角浮动区：加载转圈 / 地球仪切换钮 / Copied 提示同位互换，
   // 钉在页面角（真实截图比视口高，挂在图片角上会随内容滚出屏幕）。
   const floatingCorner = (
     <FloatingCorner
