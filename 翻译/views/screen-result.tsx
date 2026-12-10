@@ -7,7 +7,6 @@ import {
   Image,
   MagnifyGesture,
   NavigationStack,
-  ProgressView,
   Rectangle,
   ScrollView,
   Text,
@@ -180,12 +179,30 @@ const FLOAT_BUTTON_STROKE: any = { light: "rgba(255,255,255,0.22)", dark: "rgba(
 /*
   按钮面：地球仪 + 文A 双语字标（最通用的双语 / 翻译符号）。
 
-  地球仪用「外圈 + 经线 + 赤道」三笔搭出来，压在字标后面；字标是「文」大、亮，
-  「A」小一号、略透，基线对齐。外圈直径 34：离按钮边 3pt，不顶边。
+  地球仪用「外圈 + 经线 + 赤道」三笔搭出来，压在字标后面。外圈直径 34：离按钮边 3pt，不顶边。
+
+  字标位置互换（2026-12-11 终稿）：**动画只在点按时发生**，出现时不自动动——
+  「文」「A」各自占一个固定槽位，swap 翻转时两字向对方槽位对移（offset + spring），
+  穿过彼此落到对方位置：
+  - 显示译文（showOriginal=false）：文左 A 右，文全亮；
+  - 显示原文（showOriginal=true）：A 左 文 右，A 全亮；
+  点按切换原图/译文图时两字带弹簧互换位置。
+  加载态字标也是静态的（文左 A 右）——不自动循环动画。
+
+  动画坑（已验证）：数值属性（offset/opacity）+ boolean value 的 animation
+  与 pressed 按钮同模式可用；foregroundStyle 字符串不参与插值，
+  明暗一律用 opacity 数值表达。
 */
 const GLOBE_SIZE = 34
+/** 字标槽宽：「文」17pt 字、「A」12.5pt 字各自固定槽位，总宽 30.5 在 34pt 球内居中。 */
+const GLYPH_WEN_SLOT = 19
+const GLYPH_A_SLOT = 10
+const GLYPH_SPACING = 1.5
+/** 互换位移：文右移（A槽宽+间距）、A 左移（文槽宽+间距），落下后正好在对方槽位。 */
+const WEN_TRAVEL = GLYPH_A_SLOT + GLYPH_SPACING
+const A_TRAVEL = GLYPH_WEN_SLOT + GLYPH_SPACING
 
-function GlobeBilingualMark(): any {
+export function GlobeBilingualMark(props: { swap?: boolean }): any {
   return (
     <ZStack frame={{ width: GLOBE_SIZE, height: GLOBE_SIZE }}>
       <Circle
@@ -197,31 +214,49 @@ function GlobeBilingualMark(): any {
         frame={{ width: GLOBE_SIZE * 0.42, height: GLOBE_SIZE }}
       />
       <Rectangle fill="rgba(255,255,255,0.42)" frame={{ width: GLOBE_SIZE * 0.90, height: 1 }} />
-      <BilingualMark />
+      <BilingualMark swap={props.swap} />
     </ZStack>
   )
 }
 
-function BilingualMark(): any {
+export function BilingualMark(props: { swap?: boolean }): any {
+  const swap = props.swap === true
+  const glide = Animation.spring({ response: 0.4, dampingFraction: 0.74 })
   return (
-    <HStack spacing={1.5} alignment="lastTextBaseline">
+    <HStack spacing={GLYPH_SPACING} frame={{ width: GLYPH_WEN_SLOT + GLYPH_A_SLOT + GLYPH_SPACING }}>
+      {/* 「文」在左槽，swap 时滑到右槽；当前显示译文时全亮。 */}
       <Text
         font={17}
         fontWeight="bold"
         foregroundStyle="white"
         lineLimit={1}
         textSelection={false}
+        frame={{ width: GLYPH_WEN_SLOT }}
+        offset={{ x: swap ? WEN_TRAVEL : 0, y: 0 }}
+        opacity={swap ? 0.62 : 1}
+        animation={{ animation: glide, value: swap }}
       >{"文"}</Text>
+      {/* 「A」在右槽，swap 时滑到左槽；当前显示原文时全亮。 */}
       <Text
         font={12.5}
         fontWeight="semibold"
         foregroundStyle="rgba(255,255,255,0.80)"
         lineLimit={1}
         textSelection={false}
+        frame={{ width: GLYPH_A_SLOT }}
+        offset={{ x: swap ? -A_TRAVEL : 0, y: 0 }}
+        opacity={swap ? 1 : 0.62}
+        animation={{ animation: glide, value: swap }}
       >{"A"}</Text>
     </HStack>
   )
 }
+
+/**
+ * 已删除：useSwapPulse / useGlobeSpin 自动循环动画（2026-12-11 用户口径：
+ * 「这个按钮是我点击的时候在运动，而不是像现在出来直接运动」——
+ * 按钮出现时不自动动，字标/地球仪一律静态，只响应点按互换）。
+ */
 
 function FloatingCorner(props: {
   status: "loading" | "done" | "error"
@@ -245,7 +280,9 @@ function FloatingCorner(props: {
         <ZStack frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }}>
           <Circle fill={FLOAT_BUTTON_FILL} frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }} />
           <Circle stroke={{ shapeStyle: FLOAT_BUTTON_STROKE, strokeStyle: { lineWidth: 0.5 } }} frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }} />
-          <ProgressView />
+          {/* 加载态与完成态同一颗静态「地球仪 + 文A」字标：出现时不自动动
+              （用户口径），完成态点按才会互换；加载中不可点。 */}
+          <GlobeBilingualMark />
         </ZStack>
       </HStack>
     )
@@ -295,7 +332,10 @@ function FloatingCorner(props: {
               frame={{ width: FLOAT_BUTTON_SIZE, height: FLOAT_BUTTON_SIZE }}
               contentShape="circle"
             >
-              <GlobeBilingualMark />
+              {/* 完成态字标绑定显示状态：显示译文时文左 A 右，显示原文时两字
+                  互换位置（A 到左边）；点按切换即两字滑过彼此互换槽位。
+                  动画只发生在点按切图时，出现时不自动动。 */}
+              <GlobeBilingualMark swap={props.showOriginal} />
             </ZStack>
           </Button>
         </ZStack>
