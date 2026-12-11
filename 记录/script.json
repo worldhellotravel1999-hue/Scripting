@@ -1,0 +1,46 @@
+{
+  "version" : "",
+  "localizedNames" : {
+    "pt" : "",
+    "es" : "",
+    "ja" : "",
+    "it" : "",
+    "de" : "",
+    "ru" : "",
+    "en" : "",
+    "fr" : "",
+    "zh" : ""
+  },
+  "iconImage" : "",
+  "entry" : "index.tsx",
+  "runInApp" : false,
+  "description" : "Usage & balances · Daily check-ins  \n> OpenAI-compatible API · Chat Completions > ⌁ Local\/LAN access · iCloud credential sync",
+  "remoteResource" : {
+    "url" : "https:\/\/github.com\/worldhellotravel1999-hue\/Scripting\/tree\/main\/记录",
+    "autoUpdateInterval" : null,
+    "hash" : "15671317-8CDB-49A2-A64A-D5C89537A3FC"
+  },
+  "contributors" : [
+
+  ],
+  "localizedDescriptions" : {
+    "ja" : "",
+    "ru" : "",
+    "it" : "",
+    "es" : "",
+    "en" : "",
+    "de" : "",
+    "pt" : "",
+    "zh" : "",
+    "fr" : ""
+  },
+  "color" : "rgba(102, 196, 235,1)",
+  "icon" : "terminal.fill",
+  "remoteDefinitionId" : null,
+  "name" : "WorkFree",
+  "intentInputTypes" : [
+
+  ],
+  "permissions" : null,
+  "author" : null
+}
