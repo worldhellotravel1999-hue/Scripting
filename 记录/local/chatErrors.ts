@@ -1,5 +1,27 @@
 export class ChatUpstreamError extends Error {
-  constructor(message: string, readonly detail = message, readonly status?: number, readonly initialRejection = false) { super(message) }
+  constructor(
+    message: string,
+    readonly detail = message,
+    readonly status?: number,
+    readonly initialRejection = false,
+    readonly retryAfterMs?: number,
+  ) { super(message) }
+}
+
+export function parseRetryAfterMs(header: string | null | undefined): number | undefined {
+  if (!header) return undefined
+  const value = header.trim()
+  if (!value) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(value)) {
+    const ms = Math.round(Number(value) * 1000)
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined
+  }
+  const at = Date.parse(value)
+  if (Number.isFinite(at)) {
+    const ms = at - Date.now()
+    return ms > 0 ? ms : undefined
+  }
+  return undefined
 }
 
 // An SSE error or a 5xx can occur after generation began, so neither authorizes a replay.
@@ -39,11 +61,43 @@ export class ChatTransportError extends ChatUpstreamError {
   }
 }
 
-/** 只包住凭据获取、fetch 或一次读取，不把解析、业务错误或客户端写入归为断网。 */
-export async function chatIO<T>(phase: Phase, signal: { readonly aborted: boolean } | undefined, action: () => Promise<T>, status?: number): Promise<T> {
+type Cancellation = {
+  readonly aborted: boolean
+  addEventListener?(type: "abort", listener: () => void): void
+  removeEventListener?(type: "abort", listener: () => void): void
+}
+
+/** Abort-aware sleep used for transient 429 backoff and per-account pacing. */
+export function sleepWithSignal(ms: number, signal?: Cancellation): Promise<void> {
+  if (ms <= 0) return signal?.aborted ? Promise.reject(new ClientClosedError()) : Promise.resolve()
+  if (signal?.aborted) return Promise.reject(new ClientClosedError())
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    function onAbort() {
+      if (timer !== undefined) clearTimeout(timer)
+      signal?.removeEventListener?.("abort", onAbort)
+      reject(new ClientClosedError())
+    }
+    signal?.addEventListener?.("abort", onAbort)
+    timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve()
+    }, ms)
+  })
+}
+
+/** Classify only I/O failures; cancellation must not wait for shared renewal or native callbacks. */
+export async function chatIO<T>(phase: Phase, signal: Cancellation | undefined, action: () => Promise<T>, status?: number): Promise<T> {
   if (signal?.aborted) throw new ClientClosedError()
+  let onAbort: (() => void) | undefined
   try {
-    const result = await action()
+    const result = await new Promise<T>((resolve, reject) => {
+      onAbort = () => reject(new ClientClosedError())
+      signal?.addEventListener?.("abort", onAbort)
+      if (signal?.aborted) { onAbort(); return }
+      // Both handlers remain attached if abort wins, so a late native rejection is consumed.
+      try { action().then(resolve, reject) } catch (error) { reject(error) }
+    })
     if (signal?.aborted) throw new ClientClosedError()
     return result
   } catch (error) {
@@ -51,5 +105,7 @@ export async function chatIO<T>(phase: Phase, signal: { readonly aborted: boolea
     const reason = transportReason(error)
     if (reason) throw new ChatTransportError(phase, reason, status)
     throw error
+  } finally {
+    if (onAbort) signal?.removeEventListener?.("abort", onAbort)
   }
 }

@@ -1,11 +1,13 @@
 import { fetch } from "scripting"
-import { accountCredentialVersion, accounts, credential, modelCatalog, normalizeAvatarUrl, saveCredential, saveCredentialIfCurrent, saveModelCatalog, todayInChina, updateAccount, type Account, type Credential, type ModelEntry, type Site } from "./store"
+import { freshRaccoonCredential, raccoonBalance, raccoonModels, RACCOON_ROOT } from "./raccoon"
+import { accountCredentialVersion, accounts, credential, modelCatalog, normalizeAvatarUrl, saveCredential, saveCredentialIfCurrent, saveModelCatalog, todayInChina, updateAccount, type Account, type Credential, type ModelEntry, type ModelRealm, type Site } from "./store"
 
 // Keep site and client versions together: the upstream's login and chat code changes these independently.
 const SITES: Record<Site, { api: string; origin: string }> = {
   cn: { api: "https://copilot.tencent.com", origin: "https://www.codebuddy.cn" },
   intl: { api: "https://www.codebuddy.ai", origin: "https://www.codebuddy.ai" },
   workbuddy: { api: "https://www.workbuddy.ai", origin: "https://www.workbuddy.ai" },
+  raccoon: { api: RACCOON_ROOT, origin: RACCOON_ROOT },
 }
 const LOGIN_VERSION = "2.176.0"
 const LOGIN_UA = `CLI/${LOGIN_VERSION} CodeBuddy/${LOGIN_VERSION}`
@@ -16,6 +18,7 @@ const CHAT_UA: Record<Site, string> = {
   cn: `WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/${CLI_VERSION}`,
   intl: `WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/${CLI_VERSION}`,
   workbuddy: `WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/${CLI_VERSION}`,
+  raccoon: "",
 }
 
 export type LoginSession = { site: Site; state: string; url: string; startedAt: number; accountVersions?: Record<string, number> }
@@ -25,25 +28,49 @@ export class UpstreamError extends Error {
   constructor(message: string, readonly status: number, readonly code?: number) { super(message) }
 }
 
+function isTransientNetworkError(error: unknown): boolean {
+  if (error instanceof TypeError) return true
+  const msg = error instanceof Error ? error.message : String(error ?? "")
+  return /NSURLErrorDomain|timed?\s*out|timeout|network|offline|ECONNRESET|ETIMEDOUT|EPIPE|failed to fetch|load failed|socket hang up|cancel(?:l)?ed|网络连接|请求超时/i.test(msg)
+}
+
 function loginPending(error: unknown): boolean {
   return error instanceof UpstreamError
-    ? error.code === 11217 || error.code === 12151 || error.status >= 500
-    : error instanceof TypeError
+    ? error.code === 11217 || error.code === 12151 || error.status === 429 || error.status >= 500
+    : isTransientNetworkError(error)
 }
 
 async function envelope(url: string, options: { method?: string; headers?: Record<string, string>; body?: unknown; timeout?: number } = {}): Promise<any> {
-  const response = await fetch(url, {
-    method: options.method ?? "GET", timeout: options.timeout ?? 30,
-    headers: { Accept: "application/json", "Content-Type": "application/json", ...options.headers },
-    ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
-  })
-  const raw = await response.text()
-  let payload: any
-  try { payload = JSON.parse(raw) } catch { throw new UpstreamError(`上游返回了无法解析的内容（HTTP ${response.status}）`, response.status) }
-  if (!response.ok || payload?.code !== 0) {
-    throw new UpstreamError(String(payload?.msg ?? payload?.message ?? `上游 HTTP ${response.status}`).slice(0, 180), response.status, Number(payload?.code))
+  const method = options.method ?? "GET"
+  const canRetry = method === "GET" && options.body === undefined
+  for (let attempt = 0; attempt < (canRetry ? 2 : 1); attempt++) {
+    try {
+      const response = await fetch(url, {
+        method, timeout: options.timeout ?? 30,
+        headers: { Accept: "application/json", "Content-Type": "application/json", ...options.headers },
+        ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+      })
+      if (canRetry && attempt === 0 && (response.status === 502 || response.status === 503 || response.status === 504)) {
+        try { await response.text() } catch {}
+        await new Promise<void>(resolve => setTimeout(resolve, 350))
+        continue
+      }
+      const raw = await response.text()
+      let payload: any
+      try { payload = JSON.parse(raw) } catch { throw new UpstreamError(`上游返回了无法解析的内容（HTTP ${response.status}）`, response.status) }
+      if (!response.ok || payload?.code !== 0) {
+        throw new UpstreamError(String(payload?.msg ?? payload?.message ?? `上游 HTTP ${response.status}`).slice(0, 180), response.status, Number(payload?.code))
+      }
+      return payload.data
+    } catch (error) {
+      if (canRetry && attempt === 0 && isTransientNetworkError(error)) {
+        await new Promise<void>(resolve => setTimeout(resolve, 350))
+        continue
+      }
+      throw error
+    }
   }
-  return payload.data
+  throw new Error("请求未完成")
 }
 
 function loginHeaders(site: Site): Record<string, string> {
@@ -57,6 +84,7 @@ const avatarOf = (profile: AvatarProfile | null | undefined) =>
   normalizeAvatarUrl(profile?.avatarUrl) ?? normalizeAvatarUrl(profile?.avatar_url)
 
 export async function beginLogin(site: Site): Promise<LoginSession> {
+  if (site === "raccoon") throw new Error("请使用独立的Codebuddy官网网页登录入口")
   const accountVersions = Object.fromEntries(accounts().map(item => [item.uid, accountCredentialVersion(item.uid)!]))
   const data = await envelope(`${SITES[site].api}/v2/plugin/auth/state?platform=CLI`, { method: "POST", body: {}, headers: loginHeaders(site) })
   if (typeof data?.state !== "string" || typeof data?.authUrl !== "string") throw new Error("上游未返回授权链接")
@@ -67,9 +95,10 @@ export async function beginLogin(site: Site): Promise<LoginSession> {
 }
 
 export async function pollLogin(session: LoginSession, expectedUid?: string): Promise<Credential | null> {
+  if (session.site === "raccoon") throw new Error("Codebuddy不使用 Safari 授权轮询")
   if (Date.now() - session.startedAt > 15 * 60_000) throw new Error("授权已过期，请重新发起")
-  const version = expectedUid ? (session.accountVersions ? session.accountVersions[expectedUid] : accountCredentialVersion(expectedUid)) : null
-  if (expectedUid && (version == null || accountCredentialVersion(expectedUid) !== version)) throw new Error("账号已移除或凭据已更新，请重新发起授权")
+  const version = expectedUid ? accountCredentialVersion(expectedUid) : null
+  if (expectedUid && version === null) throw new Error("账号已移除，请重新添加")
   const base = SITES[session.site].api
   let token: any
   try { token = await envelope(`${base}/v2/plugin/auth/token?state=${encodeURIComponent(session.state)}`, { headers: loginHeaders(session.site) }) }
@@ -94,12 +123,16 @@ export async function pollLogin(session: LoginSession, expectedUid?: string): Pr
     accessToken, refreshToken: String(token.refreshToken ?? token.refresh_token ?? ""),
     expiresAt: tokenExpiry(token, accessToken),
   }
-  if (expectedUid && version !== null) saveCredentialIfCurrent(value, version)
-  else if (session.accountVersions) {
-    const original = Object.hasOwn(session.accountVersions, value.uid) ? session.accountVersions[value.uid] : null
-    if (accountCredentialVersion(value.uid) !== original) throw new Error("账号已移除或凭据已更新，请重新发起授权")
+  if (expectedUid) {
+    const latestVersion = accountCredentialVersion(expectedUid)
+    if (latestVersion === null) throw new Error("账号已移除，请重新添加")
+    saveCredentialIfCurrent(value, latestVersion)
+  } else {
+    if (session.accountVersions && Object.hasOwn(session.accountVersions, value.uid) && accountCredentialVersion(value.uid) === null) {
+      throw new Error("原账号在授权期间已被移除，请重新发起授权")
+    }
     saveCredential(value)
-  } else saveCredential(value)
+  }
   return value
 }
 
@@ -134,11 +167,6 @@ function jwtPayload(token: string): Record<string, unknown> {
   } catch { return {} }
 }
 
-function jwtClaim(token: string, name: string): string {
-  const value = jwtPayload(token)[name]
-  return typeof value === "string" ? value : ""
-}
-
 // The gateway answers either an absolute expiresAt (seconds or milliseconds) or a relative expiresIn.
 // A rotated token whose expiry is not read would be refreshed again on every request.
 function absoluteExpiry(value: unknown): number {
@@ -161,11 +189,12 @@ function tokenExpiry(data: any, accessToken: string, fallback = 0): number {
 
 // Renewal is single-use upstream: refresh with the latest stored token, and after a failure
 // take a newer token another instance may have just saved instead of spending the old one again.
-export async function freshCredential(uid: string, renewWithinMs = 5 * 60_000): Promise<Credential> {
+export async function freshCredential(uid: string, renewWithinMs = 5 * 60_000, forceRefresh = false): Promise<Credential> {
   const version = accountCredentialVersion(uid)
   const saved = version === null ? null : credential(uid)
   if (!saved || version === null) throw new Error("账号凭据不存在，请重新登录")
-  if (saved.expiresAt > Date.now() + renewWithinMs) return saved
+  if (saved.site === "raccoon") return freshRaccoonCredential(uid, renewWithinMs, forceRefresh)
+  if (!forceRefresh && saved.expiresAt > Date.now() + renewWithinMs) return saved
   if (!saved.refreshToken) throw new Error("导入的 Access Token 已过期或即将过期，请重新授权或导入含刷新令牌的凭据")
   const inFlight = refreshing.get(uid)
   if (inFlight?.version === version) return inFlight.promise
@@ -173,7 +202,7 @@ export async function freshCredential(uid: string, renewWithinMs = 5 * 60_000): 
     const currentVersion = accountCredentialVersion(uid)
     const current = currentVersion === null ? null : credential(uid)
     if (!current || currentVersion === null) throw new Error("账号凭据不存在，请重新登录")
-    if (current.expiresAt > Date.now() + renewWithinMs) return current
+    if (!forceRefresh && current.expiresAt > Date.now() + renewWithinMs) return current
     if (!current.refreshToken) throw new Error("导入的 Access Token 已过期或即将过期，请重新授权或导入含刷新令牌的凭据")
     const request = async (value: Credential) => {
       const base = SITES[value.site].api
@@ -197,20 +226,30 @@ export async function freshCredential(uid: string, renewWithinMs = 5 * 60_000): 
     catch (error) {
       // WorkBuddy spends a refresh token once; another script instance may have won this renewal.
       await new Promise<void>(resolve => setTimeout(resolve, 300))
-      const latest = credential(uid)
-      if (latest && latest.expiresAt > Date.now() + renewWithinMs) return latest
-      if (!latest?.refreshToken || latest.refreshToken === current.refreshToken) {
-        // An early renewal must not break a sign-in whose access token is still usable.
-        if (latest && latest.expiresAt > Date.now()) return latest
-        if (current.expiresAt > Date.now()) return current
+      const latestVersion = accountCredentialVersion(uid)
+      const latest = latestVersion === null ? null : credential(uid)
+      if (!latest) throw new Error("账号已移除或凭据已更新，请重新发起授权")
+      // A replacement can be used only from storage; never retry an old snapshot after reauthorization.
+      if (latestVersion !== currentVersion) {
+        if (latest.expiresAt > Date.now()) return latest
+        throw error
+      }
+      if (latest.expiresAt > Date.now() + renewWithinMs) return latest
+      if (!latest.refreshToken || latest.refreshToken === current.refreshToken) {
+        // An early renewal must not break an unchanged, still-usable sign-in.
+        if (latest.expiresAt > Date.now()) return latest
         throw error
       }
       try { next = await request(latest) }
-      catch { if (latest.expiresAt > Date.now()) return latest; throw error }
+      catch {
+        const stored = accountCredentialVersion(uid) === null ? null : credential(uid)
+        if (stored && stored.expiresAt > Date.now()) return stored
+        throw error
+      }
     }
     try { saveCredentialIfCurrent({ ...next, avatarUrl: undefined }, currentVersion) }
     catch (error) {
-      const latest = credential(uid)
+      const latest = accountCredentialVersion(uid) === null ? null : credential(uid)
       if (latest && latest.expiresAt > Date.now()) return latest
       throw error
     }
@@ -224,6 +263,7 @@ export async function freshCredential(uid: string, renewWithinMs = 5 * 60_000): 
 const avatarRefreshes = new Map<string, { version: number; promise: Promise<void> }>()
 
 export async function refreshAccountAvatar(uid: string): Promise<void> {
+  if (accounts().find(item => item.uid === uid)?.site === "raccoon") return
   const account = await freshCredential(uid)
   const version = accountCredentialVersion(uid)
   if (version === null || credential(uid)?.accessToken !== account.accessToken) return
@@ -257,6 +297,7 @@ export async function refreshAccountAvatar(uid: string): Promise<void> {
 }
 
 function parseImportedCredential(raw: string, site: Site): Credential {
+  if (site === "raccoon") throw new Error("Codebuddy请使用独立官网网页登录，不能导入 WorkBuddy 凭据")
   let source: any
   try { source = JSON.parse(raw) } catch { throw new Error("所选钥匙串内容不是有效的凭据 JSON") }
   if (!source || typeof source !== "object" || Array.isArray(source)) throw new Error("所选钥匙串内容不是账号凭据")
@@ -321,6 +362,7 @@ export function parseKeychainWorkBuddy(raw: string, fallbackSite: Site): Credent
 }
 
 function chatBase(account: Credential): string {
+  if (account.site === "raccoon") return `${RACCOON_ROOT}/api/web/llm`
   if (account.site === "cn") return CHAT_CN
   if (account.domain.endsWith(".codebuddy.ai") || account.domain === "codebuddy.ai") return SITES.intl.api
   if (account.domain.endsWith(".workbuddy.ai") || account.domain === "workbuddy.ai") return SITES.workbuddy.api
@@ -363,7 +405,10 @@ export async function refreshBalance(uid: string): Promise<Account> {
   const version = accountCredentialVersion(uid)
   try {
     let remain = 0, total = 0, totalKnown = true
-    if (account.enterpriseId) {
+    if (account.site === "raccoon") {
+      remain = await raccoonBalance(account)
+      totalKnown = false
+    } else if (account.enterpriseId) {
       const data = await accountJSON(account, "/v2/billing/meter/get-enterprise-user-usage", {})
       const limit = billingNumber(data?.limitNum) ?? billingNumber(data?.limit_num)
       const used = billingNumber(data?.credit) ?? billingNumber(data?.used_num)
@@ -421,6 +466,7 @@ export async function refreshBalance(uid: string): Promise<Account> {
 }
 
 export async function checkin(uid: string): Promise<void> {
+  if (accounts().find(item => item.uid === uid)?.site === "raccoon") throw new Error("Codebuddy请使用独立签到入口")
   const account = await freshCredential(uid)
   if (account.site !== "cn" || account.enterpriseId) throw new Error("该账号不支持国内版个人签到")
   const version = accountCredentialVersion(uid)
@@ -488,15 +534,18 @@ function nonChatModel(id: string, maxOutputTokens: number, tags: string[]): bool
   return tags.some(tag => ["text-to-image", "image-to-image", "text-to-video", "image-to-video"].includes(tag.toLowerCase().trim()))
 }
 
-async function fetchCatalog(uid: string, path: string): Promise<any> {
-  const account = await freshCredential(uid)
+function fetchCatalog(account: Credential, path: string): Promise<any> {
   return envelope(`${chatBase(account)}${path}`, {
     headers: { ...billingHeaders(account), "User-Agent": CHAT_UA[account.site], "X-Product": "SaaS", Accept: "application/json, text/plain, */*" },
   })
 }
 
-// 目录 = /v3/config（全量）与 /console 企业端点（cli agent 过滤）的并集；两路独立容错。
+// 目录 = /v3/config（全量）与 /console 企业端点（cli agent 过滤）的并集；两路并发、各自容错。
 export async function fetchModels(uid: string): Promise<Array<Pick<ModelEntry, "id" | "name">>> {
+  if (accounts().find(item => item.uid === uid)?.site === "raccoon") return raccoonModels(await freshCredential(uid))
+  let account: Credential
+  try { account = await freshCredential(uid) }
+  catch (error) { throw new Error(`获取模型列表失败：${text(error)}`) }
   const entries = new Map<string, Pick<ModelEntry, "id" | "name">>()
   const collect = (raw: any) => {
     for (const item of Array.isArray(raw) ? raw : []) {
@@ -506,36 +555,74 @@ export async function fetchModels(uid: string): Promise<Array<Pick<ModelEntry, "
     }
   }
   const errors: string[] = []
-  try { collect((await fetchCatalog(uid, "/v3/config"))?.models) }
-  catch (error) { errors.push(text(error)) }
-  try {
-    const data = await fetchCatalog(uid, "/console/enterprises/personal/models")
+  const [config, consoleModels] = await Promise.allSettled([
+    fetchCatalog(account, "/v3/config"),
+    fetchCatalog(account, "/console/enterprises/personal/models"),
+  ])
+  if (config.status === "fulfilled") collect(config.value?.models)
+  else errors.push(text(config.reason))
+  if (consoleModels.status === "fulfilled") {
+    const data = consoleModels.value
     const cli = data?.agents?.find((agent: any) => agent?.name === "cli")?.models
     if (Array.isArray(cli)) {
       const byId = new Map((Array.isArray(data.models) ? data.models : []).map((item: any) => [item?.id, item]))
       for (const id of cli) collect([byId.get(id)])
     } else collect(data?.models)
-  } catch (error) { errors.push(text(error)) }
+  } else errors.push(text(consoleModels.reason))
   if (!entries.size) throw new Error(errors[0] ? `获取模型列表失败：${errors[0]}` : "上游未返回可用模型")
+  if (errors.length) {
+    const realm: ModelRealm = account.site === "cn" ? "cn" : "global"
+    for (const item of modelCatalog()) {
+      if (item.realm === realm && item.uids.includes(uid) && !entries.has(item.id)) {
+        entries.set(item.id, { id: item.id, name: item.name })
+      }
+    }
+  }
   return [...entries.values()]
+}
+
+export async function refreshAccountModels(uid: string): Promise<ModelEntry[]> {
+  const snapshot = accounts()
+  const account = snapshot.find(item => item.uid === uid)
+  if (!account) return modelCatalog()
+  const realm: ModelRealm = account.site === "raccoon" ? "raccoon" : account.site === "cn" ? "cn" : "global"
+  const fetched = await fetchModels(uid)
+  const merged = new Map<string, ModelEntry>()
+  for (const item of modelCatalog()) {
+    const keepUids = item.realm === realm ? item.uids.filter(id => id !== uid) : [...item.uids]
+    if (keepUids.length) merged.set(`${item.realm}:${item.id}`, { ...item, uids: keepUids })
+  }
+  for (const { id, name } of fetched) {
+    const key = `${realm}:${id}`
+    const existing = merged.get(key)
+    if (existing) {
+      if (!existing.uids.includes(uid)) existing.uids.push(uid)
+    } else {
+      merged.set(key, { id, name, realm, uids: [uid] })
+    }
+  }
+  const list = [...merged.values()]
+  if (list.length) saveModelCatalog(list, snapshot)
+  return list
 }
 
 export async function refreshModelCatalog(): Promise<ModelEntry[]> {
   const merged = new Map<string, ModelEntry>()
   const snapshot = accounts()
   const previous = modelCatalog()
+  const results = await Promise.all(snapshot.map(async account => {
+    const realm: ModelRealm = account.site === "raccoon" ? "raccoon" : account.site === "cn" ? "cn" : "global"
+    try {
+      return { account, realm, entries: await fetchModels(account.uid), error: null as string | null }
+    } catch (cause) {
+      return { account, realm, entries: previous.filter(item => item.realm === realm && item.uids.includes(account.uid)), error: text(cause) }
+    }
+  }))
   const errors: string[] = []
   let refreshed = 0
-  for (const account of snapshot) {
-    const realm = account.site === "cn" ? "cn" : "global"
-    let entries: Pick<ModelEntry, "id" | "name">[]
-    try {
-      entries = await fetchModels(account.uid)
-      refreshed++
-    } catch (cause) {
-      errors.push(`${account.nickname}：${text(cause)}`)
-      entries = previous.filter(item => item.realm === realm && item.uids.includes(account.uid))
-    }
+  for (const { account, realm, entries, error } of results) {
+    if (error === null) refreshed++
+    else errors.push(`${account.nickname}：${error}`)
     for (const { id, name } of entries) {
       const key = `${realm}:${id}`
       const existing = merged.get(key)
@@ -553,22 +640,32 @@ export function accountBase(account: Credential): string {
   return chatBase(account)
 }
 
+const identityCache = new Map<string, Record<string, string>>()
+const IDENTITY_CACHE_LIMIT = 32
 function identityHeaders(account: Credential): Record<string, string> {
-  const idSource = jwtClaim(account.accessToken, "id_source")
-  const tokenSource = jwtClaim(account.accessToken, "token_source")
+  const cacheKey = `${account.accessToken}\u0000${account.uid}\u0000${account.enterpriseId}`
+  const cached = identityCache.get(cacheKey)
+  if (cached) return cached
+  const claims = jwtPayload(account.accessToken)
+  const idSource = typeof claims.id_source === "string" ? claims.id_source : ""
+  const tokenSource = typeof claims.token_source === "string" ? claims.token_source : ""
   const headers: Record<string, string> = {}
   if (idSource) headers["X-Id-Source"] = idSource
-  if (!account.enterpriseId && !idSource) return headers
-  if (account.enterpriseId && tokenSource) headers["X-Auth-Method"] = tokenSource
-  const payload: Record<string, string> = { uin: account.uid }
-  if (account.enterpriseId) payload.owner_uin = account.enterpriseId
-  if (idSource) payload.id_source = idSource
-  if (account.enterpriseId && tokenSource) payload.token_source = tokenSource
-  headers["X-Userinfo"] = btoa(JSON.stringify(payload))
+  if (account.enterpriseId || idSource) {
+    if (account.enterpriseId && tokenSource) headers["X-Auth-Method"] = tokenSource
+    const payload: Record<string, string> = { uin: account.uid }
+    if (account.enterpriseId) payload.owner_uin = account.enterpriseId
+    if (idSource) payload.id_source = idSource
+    if (account.enterpriseId && tokenSource) payload.token_source = tokenSource
+    headers["X-Userinfo"] = btoa(JSON.stringify(payload))
+  }
+  if (identityCache.size >= IDENTITY_CACHE_LIMIT) identityCache.clear()
+  identityCache.set(cacheKey, headers)
   return headers
 }
 
 export function chatHeaders(account: Credential, conversationId: string, agentType: "main" | "auxiliary" = "main"): Record<string, string> {
+  if (account.site === "raccoon") return { "content-type": "application/json", authorization: `Bearer ${account.accessToken}` }
   const version = account.site === "cn" ? "5.9.3" : "5.8.4"
   const brand = account.site === "cn" ? "WorkBuddy" : "workbuddy-ai"
   const messageId = timeOrderedId().replace(/-/g, "")

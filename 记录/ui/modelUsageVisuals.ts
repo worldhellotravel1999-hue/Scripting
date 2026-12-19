@@ -39,6 +39,34 @@ export function relationPosition(row: Pick<ModelTotal, "requests" | "credits">, 
   return { x, y }
 }
 
+export type RelationMarker = {
+  key: string; row: ModelTotal; x: number; y: number; missing: boolean
+}
+
+export type RelationScale = { maxRequests: number; maxCredits: number; plotted: number; measured: number }
+
+// Request and credit maxima over the models a plot can place.
+export function relationScale(rows: ModelTotal[]): RelationScale {
+  const visible = rows.filter(row => row.requests > 0)
+  return {
+    maxRequests: Math.max(1, ...visible.map(row => row.requests)),
+    maxCredits: Math.max(0, ...visible.map(row => Math.max(0, row.credits ?? 0))),
+    plotted: visible.length,
+    measured: visible.filter(row => row.credits !== null).length,
+  }
+}
+
+// Preserve one logo per model. The view separates missing credits from the true zero
+// axis and dodges nearby icons with leader lines; it never substitutes one brand for another.
+export function relationMarkers(rows: ModelTotal[]): RelationMarker[] {
+  const visible = rows.filter(row => row.requests > 0)
+  const { maxRequests, maxCredits } = relationScale(visible)
+  return visible.map(row => {
+    const { x, y } = relationPosition(row, maxRequests, maxCredits)
+    return { key: row.key, row, x, y: y ?? 0, missing: y === null }
+  })
+}
+
 const valid = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0
 function total<T>(records: T[], get: (record: T) => unknown): number | null {
   let sum = 0
@@ -70,16 +98,17 @@ function reportCatalog(catalog: ModelEntry[], items: Account[]) {
   const accountsByUid = new Map(items.map(item => [item.uid, item]))
   const models = new Map<string, { display: ModelEntry; accounts: Map<string, Account> }>()
   for (const entry of catalog) {
-    let model = models.get(entry.id)
+    const key = reportModelId(`${entry.realm}:${entry.id}`)
+    let model = models.get(key)
     if (!model) {
       model = { display: entry, accounts: new Map() }
-      models.set(entry.id, model)
+      models.set(key, model)
     } else if (entry.realm === "cn") {
       model.display = entry
     }
     for (const uid of entry.uids) {
       const account = accountsByUid.get(uid)
-      if (account && (account.site === "cn" ? "cn" : "global") === entry.realm) {
+      if (account && (account.site === "raccoon" ? "raccoon" : account.site === "cn" ? "cn" : "global") === entry.realm) {
         model.accounts.set(uid, account)
       }
     }
@@ -111,7 +140,8 @@ export function dailyUsage(entries: RequestRecord[], catalog: ModelEntry[], from
   const start = Math.max(first, from)
   for (const entry of entries) {
     if (!(entry.at >= start && entry.at <= now)) continue
-    const index = (chinaDayStart(entry.at) - first) / dayMillis
+    const index = Math.round((chinaDayStart(entry.at) - first) / dayMillis)
+    if (index < 0 || index >= days.length) continue
     const key = reportModelId(entry.model)
     let row = counts.get(key)
     if (!row) { row = days.map(() => 0); counts.set(key, row) }
@@ -199,6 +229,15 @@ export function dailyModelMetrics(activity: ReturnType<typeof dailyUsage>, key: 
   return { daily, yesterday }
 }
 
+// Strip only separate platform tags. Preserve model names such as Qwen3 Coder and Code Llama.
+function reportName(name: string | undefined, id: string) {
+  const bare = (value: string) => value.trim()
+    .replace(/^(?:raccoon|codebuddy|workbuddy)\s*[:：]\s*/i, "")
+    .replace(/(?:\s*(?:[·•|｜]|\s[-–—]\s|[（(【\[])\s*(?:work|code|cord)(?:\s*buddy)?\s*[）)】\]]?)+$/i, "")
+    .trim()
+  return bare(name ?? "") || bare(id) || "未标记模型"
+}
+
 export function summarizeModels(entries: RequestRecord[], catalog: ModelEntry[], items: Account[] = [],
   archive?: UsageArchive, from = -Infinity, now = Infinity): ModelTotal[] {
   const aggregates = new Map<string, UsageAggregate>()
@@ -226,7 +265,7 @@ export function summarizeModels(entries: RequestRecord[], catalog: ModelEntry[],
     const balances = model ? [...model.accounts.values()].map(account => account.credits) : []
     const unlimited = balances.includes(-1)
     return {
-      key: id, id, name: model?.display.name || id || "未标记模型", requests: aggregate.requests,
+      key: id, id: id.replace(/^raccoon:/, "codebuddy:"), name: reportName(model?.display.name, id), requests: aggregate.requests,
       ...aggregateMetrics(aggregate),
       balance: balances.length && !unlimited ? total(balances, value => value) : null,
       unlimited,

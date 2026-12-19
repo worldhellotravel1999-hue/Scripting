@@ -86,8 +86,7 @@ function chatMessages(input: unknown): unknown[] {
       const previous = messages.at(-1)
       if (previous?.role === "assistant") {
         const toolCalls = Array.isArray(previous.tool_calls) ? previous.tool_calls : []
-        toolCalls.push(call)
-        previous.tool_calls = toolCalls
+        messages[messages.length - 1] = { ...previous, tool_calls: [...toolCalls, call] }
       } else messages.push({ role: "assistant", content: null, tool_calls: [call] })
       continue
     }
@@ -184,6 +183,7 @@ export function previousMessages(id: string): unknown[] {
   if (!entry) return []
   if (Date.now() - entry.touchedAt > HISTORY_TTL) { history.delete(id); return [] }
   entry.touchedAt = Date.now()
+  history.delete(id); history.set(id, entry)
   return entry.messages
 }
 
@@ -215,6 +215,7 @@ export class ResponsesStream {
   private messageOpen = false
   private answer = ""
   private readonly calls = new Map<number, PendingCall>()
+  private settled = false
   private pending: StreamEvent[] = []
 
   constructor(private readonly model: string, private readonly historyMessages: unknown[] = []) {}
@@ -313,6 +314,8 @@ export class ResponsesStream {
   }
 
   finish(usage?: unknown): StreamEvent[] {
+    if (this.settled) return []
+    this.settled = true
     this.closeMessage()
     const calls = [...this.calls.values()].sort((a, b) => a.output - b.output)
     for (const call of calls) this.closeCall(call)
@@ -326,8 +329,26 @@ export class ResponsesStream {
     return this.drain()
   }
 
-  fail(message: string): StreamEvent[] {
-    this.push("response.failed", { response: { ...this.envelope("failed"), error: { code: "server_error", message } } })
+  private rememberInterrupted(status: "cancelled" | "failed", error: Any | null): void {
+    // Keep original input plus delivered text for previous_response_id continuation.
+    // An interrupted tool call may contain invalid/partial JSON: never replay it.
+    rememberTurn(this.id, this.historyMessages, { content: this.answer })
+    const output = this.messageId ? [{ ...messageItem(this.messageId, this.answer), status: "incomplete" }] : []
+    storeResponse(this.id, { ...this.envelope(status), output, error, usage: null })
+  }
+
+  cancel(): void {
+    if (this.settled) return
+    this.settled = true
+    this.rememberInterrupted("cancelled", null)
+  }
+
+  fail(message: string, code = "server_error"): StreamEvent[] {
+    if (this.settled) return []
+    this.settled = true
+    const error = { code, message }
+    this.rememberInterrupted("failed", error)
+    this.push("response.failed", { response: { ...this.envelope("failed"), error } })
     return this.drain()
   }
 }

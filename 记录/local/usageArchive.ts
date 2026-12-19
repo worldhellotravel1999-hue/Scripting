@@ -5,7 +5,8 @@ const chinaOffset = 8 * 3_600_000
 
 export const chinaDayStart = (at: number) => Math.floor((at + chinaOffset) / dayMillis) * dayMillis - chinaOffset
 export const chinaDate = (at: number) => new Date(at + chinaOffset).toISOString().slice(0, 10)
-export const reportModelId = (model: string) => model.trim().replace(/^(cn|global):/, "").trim()
+// One report, but Raccoon points are a different unit; keep its source in archives.
+export const reportModelId = (model: string) => model.trim().replace(/^codebuddy:/, "raccoon:").replace(/^(cn|global):/, "").trim()
 
 /** Sums the same fields `summarizeRequests` used to recompute from raw attempts. */
 export type UsageAggregate = {
@@ -47,6 +48,12 @@ export function emptyAggregate(): UsageAggregate {
 
 const valid = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0
 const count = (value: unknown) => valid(value) ? Math.floor(value) : 0
+
+export function archiveThroughAt(value: unknown): number {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return 0
+  const throughAt = (value as { throughAt?: unknown }).throughAt
+  return valid(throughAt) ? throughAt : 0
+}
 
 export function addUsageRecord(target: UsageAggregate, record: RequestRecord): void {
   target.requests++
@@ -191,7 +198,7 @@ function cleanAggregate(value: unknown): UsageAggregate {
 export function validArchive(value: unknown): UsageArchive {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { throughAt: 0, days: {} }
   const input = value as { throughAt?: unknown; days?: unknown }
-  const throughAt = valid(input.throughAt) ? input.throughAt : 0
+  const throughAt = archiveThroughAt(value)
   const days: Record<string, Record<string, UsageAggregate>> = {}
   if (input.days && typeof input.days === "object" && !Array.isArray(input.days)) {
     for (const [day, models] of Object.entries(input.days as Record<string, unknown>)) {

@@ -34,7 +34,8 @@ const RULES: BrandRule[] = [
     providerAliases: ["deepseek"],
   },
   {
-    brand: makeBrand("alibaba", "Alibaba"),
+    // Qwen 系模型统一使用 Qwen 官方产品图形，而不是阿里集团标志。
+    brand: makeBrand("alibaba", "Alibaba", "qwen"),
     modelPattern: /^(?:qwen|qwq)(?=$|[-\s.]|\d)/,
     providerAliases: ["alibaba", "alibaba cloud", "aliyun", "qwen"],
   },
@@ -160,7 +161,7 @@ function modelIdentifier(value: string): string {
   // 先去除 global: 等明确的路由前缀，再移除 :free / :0 等模型后缀。
   const leaf = name.split("/").pop() || ""
   return leaf
-    .replace(/^(?:cn|us|eu|apac|global)[.:]/, "")
+    .replace(/^(?:cn|us|eu|apac|global|codebuddy|raccoon)[.:]/, "")
     .replace(/^(?:openai|anthropic|google|deepseek|alibaba|qwen|xai|moonshot|bytedance|zhipu|meta|mistral|cohere|baidu|tencent|minimax|xiaomi|perplexity|nvidia|microsoft|amazon|baai|01-ai|iflytek)[.:]/, "")
     .replace(/[:@].*$/, "")
     .replace(/_/g, "-")

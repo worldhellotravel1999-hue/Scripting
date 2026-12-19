@@ -11,6 +11,33 @@ export const creditCount = (value: unknown): number | undefined => {
 const object = (value: unknown): Usage | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Usage : undefined
 
+const CREDIT_KEYS = [
+  "credit", "credits", "points", "point", "cost",
+  "credit_cost", "points_cost", "used_points", "consumed_points", "deducted_points",
+  "used_credits", "consumed_credits",
+] as const
+
+const CREDIT_HEADERS = [
+  "x-credit-cost", "x-points-cost", "x-usage-credit", "x-usage-points", "x-consumed-points",
+] as const
+
+export function extractCredits(usage: Usage | undefined, event?: Usage, headers?: { get(name: string): string | null }): number | undefined {
+  for (const source of [usage, object(usage?.billing), object(usage?.cost_details), event]) {
+    if (!source) continue
+    for (const key of CREDIT_KEYS) {
+      const value = creditCount(source[key])
+      if (value !== undefined) return value
+    }
+  }
+  if (headers) {
+    for (const name of CREDIT_HEADERS) {
+      const value = creditCount(headers.get(name))
+      if (value !== undefined) return value
+    }
+  }
+  return undefined
+}
+
 export function mergeUsage(previous: Usage | undefined, sample: unknown): Usage | undefined {
   const incoming = object(sample)
   if (!incoming || !Object.keys(incoming).length) return previous
@@ -27,8 +54,11 @@ export function mergeUsage(previous: Usage | undefined, sample: unknown): Usage 
 export function finalizeUsage(usage: Usage): Usage {
   const input = count(usage.prompt_tokens)
   const output = count(usage.completion_tokens)
-  return count(usage.total_tokens) == null && input != null && output != null && Number.isFinite(input + output)
-    ? { ...usage, total_tokens: input + output } : usage
+  const credit = extractCredits(usage)
+  const next: Usage = count(usage.total_tokens) == null && input != null && output != null && Number.isFinite(input + output)
+    ? { ...usage, total_tokens: input + output } : { ...usage }
+  if (credit !== undefined && creditCount(next.credit) === undefined) next.credit = credit
+  return next
 }
 
 export function cacheHitTokens(usage: Usage | undefined): number | undefined {

@@ -1,5 +1,5 @@
 import { NavigationStack, Script, useEffect, useRef, useState } from "scripting"
-import { accounts, catalogAccountKey, credentialSyncEnabled, modelCatalogNeedsRefresh, readableSyncedAccounts, reconcileSyncedCredentials, restoreSyncedAccounts, subscribeStore, type Account } from "../local/store"
+import { accounts, catalogAccountKey, credentialSyncEnabled, modelCatalogNeedsRefresh, reconcileSyncedCredentials, restoreSyncedAccounts, subscribeStore, syncCloudCredentialsTick, type Account } from "../local/store"
 import { ensureModelCatalog } from "../local/gateway"
 import { freshCredential, refreshAccountAvatar } from "../local/upstream"
 import { refreshBalance } from "./balanceRefresh"
@@ -69,17 +69,15 @@ export function App() {
     void refreshBalances()
     refreshModels()
     const cloudTimer = setInterval(() => {
-      if (!credentialSyncEnabled()) return
+      if (!credentialSyncEnabled() || lock.current) return
       try {
-        const added = restoreSyncedAccounts()
-        const cleanup = reconcileSyncedCredentials()
-        const cloudCount = readableSyncedAccounts()
-        if (added || cleanup.removed || cloudCount !== null && cloudCount !== lastCloudCount)
+        const { added, removed, cloudCount } = syncCloudCredentialsTick()
+        if (added || removed || cloudCount !== null && cloudCount !== lastCloudCount)
           setRevision(value => value + 1)
         lastCloudCount = cloudCount
         if (added) void refreshBalances()
       } catch (error) { console.warn("iCloud 账号恢复失败", error) }
-    }, 30_000)
+    }, 90_000)
     const removeResume = Script.onResume(() => { setRevision(value => value + 1); void refreshBalances(); refreshModels() })
     return () => { active.current = false; stopWatchingAccounts(); clearInterval(cloudTimer); removeResume() }
   }, [])

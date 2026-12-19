@@ -1,7 +1,8 @@
-import { Button, Circle, GeometryReader, HStack, Image, Rectangle, RoundedRectangle, Text, VStack, ZStack, useState,
-  type Color, type DynamicShapeStyle, type VirtualNode } from "scripting"
-import { layout, palette } from "./DashboardTheme"
-import { brandImage, brandInitials, chinaDate, dailyModelMetrics, dailyUsage, relationPosition, type ModelTotal } from "./modelUsageVisuals"
+import { Button, Circle, GeometryReader, HStack, Image, LazyVGrid, Rectangle, RoundedRectangle, ScrollView, Text, VStack, ZStack, useMemo, useState,
+  type DynamicShapeStyle, type VirtualNode } from "scripting"
+import { layout, matrixTones, palette, type MetricTone } from "./DashboardTheme"
+import { brandImage, brandInitials, chinaDate, dailyModelMetrics, dailyUsage, type ModelTotal } from "./modelUsageVisuals"
+import { relationPlot } from "./relationPlot"
 
 export const valueText = (value: number | null, digits = 2) => value === null ? "—" :
   value !== 0 && Math.abs(value) < Math.pow(10, -digits) ? value.toExponential(2) : value.toLocaleString("zh-CN", { maximumFractionDigits: digits })
@@ -9,10 +10,13 @@ export const percent = (value: number | null) => value === null ? "—" : `${val
 
 export function BrandMark({ row, size = 22 }: { row: ModelTotal; size?: number }) {
   const image = brandImage(row.id, row.name)
-  return <ZStack frame={{ width: size, height: size }} accessibilityHidden>
-    {image ? <Image image={image} renderingMode="original" resizable scaleToFit frame={{ width: size - 4, height: size - 4 }}
-      background={{ style: palette.logoPaper, shape: { type: "rect", cornerRadius: 3 } }} />
-      : <Text font={Math.max(7, size / 2.4)} fontWeight="semibold" foregroundStyle={palette.muted}>{brandInitials(row.name)}</Text>}
+  // Keep the complete logo on opaque paper, including thin black artwork in dark mode.
+  const inset = size >= 28 ? 6 : size >= 20 ? 2 : 1
+  return <ZStack frame={{ width: size, height: size }} accessibilityHidden
+    background={{ style: palette.logoPaper, shape: { type: "rect", cornerRadius: Math.max(2, size / 6) } }}>
+    {image ? <Image image={image} renderingMode="original" resizable scaleToFit interpolation="high" antialiased
+      frame={{ width: size - inset, height: size - inset }} />
+      : <Text font={Math.max(7, size / 2.4)} fontWeight="semibold" foregroundStyle="#172124">{brandInitials(row.name)}</Text>}
   </ZStack>
 }
 
@@ -30,33 +34,18 @@ function DailyLabel({ day, count, compact }: { day: number; count: number; compa
   </>
 }
 
-function TrendLine({ x1, y1, x2, y2 }: { x1: number; y1: number; x2: number; y2: number }) {
-  return <Rectangle fill={palette.greenBright} frame={{ width: Math.hypot(x2 - x1, y2 - y1), height: 1.5 }}
+function TrendLine({ x1, y1, x2, y2, thickness = 1.5, color = palette.greenBright, opacity = 1 }: {
+  x1: number; y1: number; x2: number; y2: number; thickness?: number; color?: DynamicShapeStyle; opacity?: number
+}) {
+  return <Rectangle fill={color} opacity={opacity} frame={{ width: Math.hypot(x2 - x1, y2 - y1), height: thickness }}
     rotationEffect={Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI}
     position={{ x: (x1 + x2) / 2, y: (y1 + y2) / 2 }} animation={{ animation: Animation.easeOut(0.45), value: `${x1}:${y1}:${x2}:${y2}` }}
     accessibilityHidden allowsHitTesting={false} />
 }
 
-function metricTone(light: Color, dark: Color, lightInk: Color, darkInk: Color) {
-  return {
-    color: { light, dark }, ink: { light: lightInk, dark: darkInk },
-    wash: { light: { color: light, opacity: 0.09 }, dark: { color: dark, opacity: 0.12 } },
-    band: { light: { color: light, opacity: 0.16 }, dark: { color: dark, opacity: 0.22 } },
-  } satisfies Record<string, DynamicShapeStyle>
-}
-
-const matrixTones = {
-  mint: metricTone("#009A72", "#49D9AB", "#007456", "#7DECC7"),
-  blue: metricTone("#2276EB", "#65ABFF", "#195BB6", "#9AC8FF"),
-  teal: metricTone("#009CAD", "#48D6DD", "#00707C", "#7AE9EF"),
-  pink: metricTone("#EE427D", "#FF79A7", "#B62256", "#FF9EBE"),
-  violet: metricTone("#7554E6", "#AC97FF", "#5939B7", "#C7B6FF"),
-  orange: metricTone("#E77B21", "#FFAF61", "#AB4D08", "#FFC58D"),
-}
-
-function MetricBars({ series, tone }: { series: (number | null)[]; tone: ReturnType<typeof metricTone> }) {
+function MetricBars({ series, tone }: { series: (number | null)[]; tone: MetricTone }) {
   const history = series.slice(0, -1).filter((value): value is number => value !== null)
-  const historyMin = Math.min(...history)
+  const historyMin = history.length ? Math.min(...history) : 0
   const historyMax = Math.max(0, ...history)
   const max = Math.max(historyMax, series[series.length - 1] ?? 0) || 1
   const plotWidth = 40
@@ -87,7 +76,7 @@ function MetricBars({ series, tone }: { series: (number | null)[]; tone: ReturnT
 
 export function ModelMetricsMatrix({ row, activity }: { row: ModelTotal; activity: ReturnType<typeof dailyUsage> }) {
   const [revealed, setRevealed] = useState(false)
-  const { daily, yesterday } = dailyModelMetrics(activity, row.key)
+  const { daily, yesterday } = useMemo(() => dailyModelMetrics(activity, row.key), [activity, row.key])
   const metrics = [
     { key: "credits", label: "回传积分", icon: "arrow.up.right", tone: matrixTones.mint, value: valueText(row.credits, 4) },
     { key: "balance", label: "剩余积分", icon: "creditcard.fill", tone: matrixTones.blue, value: row.unlimited ? "不限量" : valueText(row.balance) },
@@ -166,7 +155,9 @@ export function ModelMetricsMatrix({ row, activity }: { row: ModelTotal; activit
   </VStack>
 }
 
-export function Heatmap({ rows, activity }: { rows: ModelTotal[]; activity: ReturnType<typeof dailyUsage> }) {
+export function Heatmap({ rows, activity, trailing }: {
+  rows: ModelTotal[]; activity: ReturnType<typeof dailyUsage>; trailing?: VirtualNode
+}) {
   const [showAll, setShowAll] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const [progress, setProgress] = useState(0)
@@ -181,17 +172,23 @@ export function Heatmap({ rows, activity }: { rows: ModelTotal[]; activity: Retu
     try { void withAnimation(Animation.easeOut(0.42), change).catch(change) }
     catch { change() }
   }
+  const toggleAll = () => {
+    const next = !showAll
+    const change = () => { setShowAll(next) }
+    try { void withAnimation(Animation.easeOut(0.32), change).catch(change) }
+    catch { change() }
+  }
   const visible = showAll ? rows : rows.slice(0, 5)
   const zeroCounts = days.map(() => 0)
   const period = days.length === 1 ? shortDate(days[0]) : `${shortDate(days[0])} 至 ${shortDate(days[days.length - 1])}`
   const hasOlderRequests = rows.reduce((sum, row) => sum + row.requests, 0) > totals.reduce((sum, count) => sum + count, 0)
-  return <VStack alignment="leading" spacing={10} frame={{ maxWidth: "infinity", alignment: "leading" }}
+  return <VStack alignment="leading" spacing={layout.reportGap} frame={{ maxWidth: "infinity", alignment: "leading" }}
     onAppear={revealCharts}
     onDisappear={() => {
       setSelected(null)
       setProgress(0)
     }}>
-    <CompactRelation rows={rows} progress={progress} />
+    {!!rows.length && <CompactRelation rows={rows} progress={progress} trailing={trailing} />}
     <VStack alignment="leading" spacing={4} padding={{ horizontal: 10, vertical: 8 }}
       frame={{ maxWidth: "infinity", alignment: "leading" }} background={{ style: palette.band, shape: { type: "rect", cornerRadius: layout.radius } }}>
       <HStack spacing={4}>
@@ -225,213 +222,249 @@ export function Heatmap({ rows, activity }: { rows: ModelTotal[]; activity: Retu
       </HStack>
     </VStack>
     <DailyBars days={days} totals={totals} progress={progress} />
-    <HStack spacing={5}>
-      <Image systemName="chart.bar.xaxis" font="caption2" foregroundStyle={palette.green} accessibilityHidden />
-      <Text font="caption2" fontWeight="semibold" foregroundStyle={palette.ink} accessibilityAddTraits="isHeader">模型排行</Text>
-      {hasOlderRequests && <Text font="caption2" foregroundStyle={palette.muted}>含每日图时段以外的请求</Text>}
-    </HStack>
+    {hasOlderRequests && <Text font="caption2" foregroundStyle={palette.muted}>含每日图时段以外的请求</Text>}
     {visible.map((row, index) => {
       const dailyCounts = counts.get(row.key) ?? zeroCounts
       const active = selected === row.key
-      return <VStack key={row.key} alignment="leading" spacing={4} padding={{ vertical: 2 }}>
+      const rowDelay = 0.08 + Math.min(index, 8) * 0.05
+      return <VStack key={row.key} alignment="leading" spacing={4} padding={{ vertical: 2 }}
+        opacity={progress} offset={{ x: 0, y: (1 - progress) * 10 }}
+        animation={{ animation: Animation.spring({ duration: 0.5, bounce: 0.1 }).delay(rowDelay), value: progress }}
+        transition={Transition.opacity().combined(Transition.move("bottom")).animation(Animation.easeOut(0.28))}>
         <Button buttonStyle="plain" accessibilityLabel={`第 ${index + 1} 名，${row.name}，所选时段 ${valueText(row.requests, 0)} 次请求`}
           accessibilityValue={active ? "已展开" : "已收起"} accessibilityHint="查看模型明细" action={() => toggleModel(row.key, active)}>
           <HStack spacing={8} frame={{ minHeight: layout.hitTarget }} contentShape="rect">
-            <Text font="footnote" fontWeight="semibold" monospacedDigit foregroundStyle={index < 3 ? palette.medalInk : palette.muted}
-              frame={{ width: 24, height: 24 }} background={index < 3 ? { style: medalColors[index], shape: { type: "rect", cornerRadius: layout.smallRadius } } : undefined}>{index + 1}</Text>
+            <Text font="footnote" fontWeight="semibold" monospacedDigit lineLimit={1} minScaleFactor={0.65}
+              foregroundStyle={index < 3 ? palette.medalInk : palette.ink} frame={{ width: 24, height: 24 }}
+              background={{ style: medalColors[index] ?? palette.well, shape: { type: "rect", cornerRadius: layout.smallRadius } }}
+              scaleEffect={0.74 + progress * 0.26}
+              animation={{ animation: Animation.spring({ duration: 0.46, bounce: 0.24 }).delay(rowDelay), value: progress }}>{index + 1}</Text>
             <BrandMark row={row} size={24} />
             <Text font="subheadline" fontWeight="medium" foregroundStyle={palette.ink} lineLimit={2}
               frame={{ maxWidth: "infinity", alignment: "leading" }}>{row.name}</Text>
             <Text font="subheadline" fontWeight="semibold" monospacedDigit foregroundStyle={palette.ink} contentTransition="numericText"
               animation={{ animation: Animation.spring({ duration: 0.45, bounce: 0.15 }), value: row.requests }}>{valueText(row.requests, 0)}</Text>
             <Text font="caption2" foregroundStyle={palette.muted}>次</Text>
-            <Image systemName={active ? "chevron.up" : "chevron.down"} font="caption2" fontWeight="semibold" foregroundStyle={palette.muted} accessibilityHidden />
+            <Image systemName="chevron.down" font="caption2" fontWeight="semibold" foregroundStyle={palette.muted} accessibilityHidden
+              rotationEffect={active ? 180 : 0} animation={{ animation: Animation.easeOut(0.26), value: active }} />
           </HStack>
         </Button>
         <HStack spacing={3} padding={{ horizontal: 10 }}>
           {dailyCounts.map((count, dayIndex) => {
             const level = maxCount === 0 ? 0 : Math.ceil((heatColors.length - 1) * count / maxCount)
+            const cellDelay = 0.1 + Math.min(index, 8) * 0.04 + dayIndex * 0.015
             return <ZStack key={days[dayIndex]} frame={{ maxWidth: "infinity", height: 18 }}
               accessibilityElement="ignore" accessibilityLabel={`${row.name}，${chinaDate(days[dayIndex])}，${count} 次`}>
-              <RoundedRectangle cornerRadius={3} fill={heatColors[level]} opacity={0.45 + progress * 0.55}
-                animation={{ animation: Animation.easeOut(0.45), value: `${level}:${progress}` }} />
+              <RoundedRectangle cornerRadius={3} fill={heatColors[level]} opacity={0.3 + progress * 0.7}
+                scaleEffect={{ x: 0.55 + progress * 0.45, y: 0.55 + progress * 0.45 }}
+                animation={{ animation: Animation.easeOut(0.4).delay(cellDelay), value: `${level}:${progress}:${count}` }} />
               {count > 0 && <Text font="caption2" fontWeight="medium" monospacedDigit lineLimit={1} minScaleFactor={0.8}
                 foregroundStyle={level >= 4 ? palette.heatOnStrong : palette.ink} contentTransition="numericText"
-                animation={{ animation: Animation.easeOut(0.35), value: count }}>{count}</Text>}
+                opacity={progress}
+                animation={{ animation: Animation.easeOut(0.32).delay(cellDelay + 0.05), value: `${count}:${progress}` }}>{count}</Text>}
             </ZStack>
           })}
         </HStack>
-        {active && <VStack alignment="leading" spacing={8} padding={{ top: 4 }} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+        {active && <VStack alignment="leading" spacing={8} padding={{ top: 4 }} frame={{ maxWidth: "infinity", alignment: "leading" }}
+          transition={Transition.opacity().combined(Transition.move("top")).animation(Animation.easeOut(0.3))}>
           <ModelMetricsMatrix key={row.key} row={row} activity={activity} />
         </VStack>}
       </VStack>
     })}
-    <HStack spacing={5} accessibilityElement="combine">
+    {!!rows.length && <HStack spacing={5} accessibilityElement="combine" opacity={0.3 + progress * 0.7}
+      animation={{ animation: Animation.easeOut(0.5).delay(0.25), value: progress }}>
       <Text font="caption2" foregroundStyle={palette.muted} frame={{ maxWidth: "infinity", alignment: "leading" }}>{`每日请求强度 · ${period}`}</Text>
       <Text font="caption2" monospacedDigit foregroundStyle={palette.muted}>0</Text>
       <HStack spacing={2} accessibilityHidden>{heatColors.map((color, index) => <RoundedRectangle key={index} cornerRadius={2}
         fill={color} frame={{ width: 10, height: 8 }} />)}</HStack>
       <Text font="caption2" monospacedDigit foregroundStyle={palette.muted}>{`${maxCount} 次`}</Text>
-    </HStack>
+    </HStack>}
     {rows.length > 5 && <Button buttonStyle="plain" accessibilityLabel={showAll ? "只看前 5 名" : `展开全部 ${rows.length} 个模型`}
-      action={() => setShowAll(!showAll)}>
+      action={toggleAll}>
       <HStack spacing={5} frame={{ maxWidth: "infinity", minHeight: layout.hitTarget }} contentShape="rect" foregroundStyle={palette.green}>
         <Text font="caption2" fontWeight="medium">{showAll ? "收起" : `全部 ${rows.length} 个`}</Text>
-        <Image systemName={showAll ? "chevron.up" : "chevron.down"} font="caption2" accessibilityHidden />
+        <Image systemName="chevron.down" font="caption2" rotationEffect={showAll ? 180 : 0}
+          animation={{ animation: Animation.easeOut(0.26), value: showAll }} accessibilityHidden />
       </HStack>
     </Button>}
   </VStack>
 }
 
-const modelColors = [palette.greenBright, palette.chartBlue, palette.orange, palette.edgeStrong]
+const modelColors = [palette.greenBright, palette.chartBlue, palette.orange, palette.red, matrixTones.violet.ink,
+  matrixTones.teal.ink, matrixTones.pink.ink, matrixTones.blue.ink, matrixTones.orange.ink, palette.green]
+const modelColor = (index: number) => modelColors[index % modelColors.length]
 
 function DistributionCount({ value }: { value: number }) {
   return <Text font="caption" fontWeight="semibold" monospacedDigit foregroundStyle={palette.ink} lineLimit={1}
-    contentTransition="numericText" animation={{ animation: Animation.easeOut(0.28), value }}
+    layoutPriority={1} minScaleFactor={0.75} contentTransition="numericText" animation={{ animation: Animation.easeOut(0.28), value }}
     transition={Transition.opacity()}>{valueText(value, 0)}</Text>
 }
 
 function RequestDistribution({ rows, total, progress, showStats }: {
   rows: ModelTotal[]; total: number; progress: number; showStats: boolean
 }) {
-  const models = rows.slice(0, 3)
-  const segments = models.map(row => ({ key: row.key, requests: row.requests }))
-  if (rows.length > models.length) {
-    segments.push({ key: "other-models", requests: total - models.reduce((sum, row) => sum + row.requests, 0) })
-  }
-  return <VStack alignment="leading" spacing={5} frame={{ maxWidth: "infinity" }} accessibilityHidden>
+  return <VStack alignment="leading" spacing={4} frame={{ maxWidth: "infinity" }} fixedSize={{ horizontal: false, vertical: true }}>
     <HStack spacing={6}>
-      <Text font="caption2" foregroundStyle={palette.muted}>请求分布</Text>
-      <VStack frame={{ maxWidth: "infinity", height: 7 }} background={{ style: palette.edge, shape: { type: "rect", cornerRadius: 4 } }}>
+      <Text font="caption2" foregroundStyle={palette.muted} fixedSize>请求分布</Text>
+      <VStack frame={{ maxWidth: "infinity", height: 6 }} background={{ style: palette.edge, shape: { type: "rect", cornerRadius: 3 } }}>
         <GeometryReader>{({ size }) => {
-          const gap = 1
-          const available = Math.max(0, size.width - gap * Math.max(0, segments.length - 1))
-          return <HStack spacing={gap} frame={{ width: size.width, height: 7, alignment: "leading" }}
+          const gap = rows.length * 3 <= size.width ? 1 : 0
+          const available = Math.max(0, size.width - gap * Math.max(0, rows.length - 1))
+          return <HStack spacing={gap} frame={{ width: size.width, height: 6, alignment: "leading" }}
             scaleEffect={{ x: progress, y: 1, anchor: "leading" }} animation={{ animation: Animation.easeOut(0.5), value: progress }}>
-            {segments.map((segment, index) => <RoundedRectangle key={index} cornerRadius={3}
-              fill={modelColors[index]} frame={{ width: available * segment.requests / Math.max(1, total), height: 7 }}
+            {rows.map((segment, index) => <RoundedRectangle key={segment.key} cornerRadius={2.5}
+              fill={modelColor(index)} frame={{ width: available * segment.requests / Math.max(1, total), height: 6 }}
               animation={{ animation: Animation.easeOut(0.35), value: `${segment.key}:${available}:${segment.requests}:${total}` }} />)}
           </HStack>
         }}</GeometryReader>
       </VStack>
       {showStats && <DistributionCount value={total} />}
     </HStack>
-    <HStack spacing={6} frame={{ maxWidth: "infinity", alignment: "leading" }}>
-      <Text font="caption2" foregroundStyle={palette.muted}>使用模型</Text>
-      <HStack spacing={4} frame={{ maxWidth: "infinity", alignment: "leading" }}>
-        {models.map((row, index) => <HStack key={row.key} spacing={2}>
-          <Circle fill={modelColors[index]} frame={{ width: 4, height: 4 }} />
-          <ZStack frame={{ width: 18, height: 18 }} background={{ style: palette.logoPaper, shape: { type: "rect", cornerRadius: 4 } }}>
-            <BrandMark row={row} size={16} />
-          </ZStack>
-        </HStack>)}
-        {rows.length > models.length && <HStack spacing={2}>
-          <Circle fill={modelColors[3]} frame={{ width: 4, height: 4 }} />
-          <Image systemName="ellipsis" font="caption2" foregroundStyle={palette.muted} />
-        </HStack>}
+    <HStack alignment="top" spacing={6} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+      <Text font="caption2" foregroundStyle={palette.muted} frame={{ minHeight: 16 }} fixedSize>使用模型</Text>
+      {/* Two 14 pt rows, a 4 pt gap and 1 pt of padding at each edge. */}
+      <ScrollView axes="vertical" frame={{ maxWidth: "infinity", minHeight: 16, maxHeight: 34 }}
+        scrollBounceBehavior="basedOnSize" scrollIndicator="automatic">
+        <LazyVGrid columns={[{ size: { type: "adaptive", min: 23 }, spacing: 4, alignment: "leading" }]}
+          alignment="leading" spacing={4} padding={{ vertical: 1, trailing: 4 }} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+          {rows.map((row, index) => <HStack key={row.key} spacing={3}>
+            <Circle fill={modelColor(index)} frame={{ width: 4, height: 4 }} />
+            <BrandMark row={row} size={14} />
+          </HStack>)}
+        </LazyVGrid>
+      </ScrollView>
+      <HStack spacing={6} frame={{ minHeight: 16 }} fixedSize>
+        {showStats && <DistributionCount value={rows.length} />}
+        <Image systemName={showStats ? "chevron.up" : "chevron.down"} font="caption2" foregroundStyle={palette.blue} />
       </HStack>
-      {showStats && <DistributionCount value={rows.length} />}
-      <Image systemName={showStats ? "chevron.up" : "chevron.down"} font="caption2" foregroundStyle={palette.blue} />
     </HStack>
   </VStack>
 }
 
-export function CompactRelation({ rows, progress, empty }: {
-  rows: ModelTotal[]; progress: number; empty?: VirtualNode
+const relationGreen: DynamicShapeStyle = { light: "#47B65A", dark: "#83D991" }
+
+function RelationCanvas({ rows, progress }: { rows: ModelTotal[]; progress: number }) {
+  return <GeometryReader>{({ size }) => {
+    const plot = relationPlot(rows, size.width)
+    const { width, left, top, bottom, axisY, missingY, dot, plotWidth, scale, markers, segments } = plot
+    const displaced = markers.filter(marker => Math.hypot(marker.center.x - marker.anchor.x, marker.center.y - marker.anchor.y) > 1)
+    const xTicks = [...new Set([0, Math.floor(scale.maxRequests / 2), scale.maxRequests])]
+    return <ScrollView axes="vertical" scrollBounceBehavior="basedOnSize" scrollIndicator="automatic"
+      defaultScrollAnchor={scale.measured ? "top" : "bottom"}>
+      <ZStack alignment="topLeading" frame={{ width, height: plot.height }} accessibilityHidden>
+        {[0, 0.5, 1].map(fraction => {
+          const y = bottom - fraction * (bottom - top)
+          return <Rectangle key={`grid-${fraction}`} fill={fraction === 0 ? palette.edgeStrong : palette.edge}
+            frame={{ width: plotWidth, height: 0.7 }} position={{ x: left + plotWidth / 2, y }} />
+        })}
+        {(scale.maxCredits > 0 ? [0, 0.5, 1] : [0]).map(fraction => <Text key={`credits-${fraction}`}
+          font={9} monospacedDigit foregroundStyle={palette.muted} lineLimit={1} minScaleFactor={0.65}
+          frame={{ width: left - 10, alignment: "trailing" }} position={{ x: (left - 10) / 2, y: bottom - fraction * (bottom - top) }}>
+          {valueText(fraction * scale.maxCredits, 2)}
+        </Text>)}
+        {xTicks.map(value => <Text key={`requests-${value}`} font={9} monospacedDigit foregroundStyle={palette.muted}
+          position={{ x: left + plotWidth * value / scale.maxRequests, y: axisY }}>{valueText(value, 0)}</Text>)}
+        {markers.some(marker => marker.missing) && <Text font={9} foregroundStyle={palette.muted} lineLimit={1}
+          frame={{ width: left - 10, alignment: "trailing" }} position={{ x: (left - 10) / 2, y: missingY }}>未回传</Text>}
+        {segments.map(segment => <TrendLine key={`series-${segment.key}`} x1={segment.from.x} y1={segment.from.y}
+          x2={segment.to.x} y2={segment.to.y} thickness={2.2} color={relationGreen} opacity={progress} />)}
+        {displaced.map(marker => <TrendLine key={`leader-${marker.key}`} x1={marker.anchor.x} y1={marker.anchor.y}
+          x2={marker.center.x} y2={marker.center.y} thickness={0.8} color={relationGreen} opacity={progress * 0.65} />)}
+        {displaced.map(marker => <Circle key={`sample-${marker.key}`} fill={marker.missing ? palette.edgeStrong : relationGreen}
+          frame={{ width: 3.5, height: 3.5 }} position={marker.anchor} />)}
+        {markers.map(marker => <ZStack key={`model-${marker.key}`} frame={{ width: dot, height: dot }}
+          opacity={marker.missing ? 0.6 : 1} scaleEffect={0.85 + progress * 0.15} position={marker.center}
+          animation={{ animation: Animation.easeOut(0.45), value: progress }}>
+          <RoundedRectangle cornerRadius={5} fill={palette.logoPaper}
+            stroke={{ shapeStyle: marker.missing ? palette.edgeStrong : relationGreen,
+              strokeStyle: { lineWidth: 1.6, dash: marker.missing ? [3, 2] : undefined } }} />
+          <BrandMark row={marker.row} size={dot - 4} />
+        </ZStack>)}
+      </ZStack>
+    </ScrollView>
+  }}</GeometryReader>
+}
+
+export function CompactRelation({ rows, progress, trailing }: {
+  rows: ModelTotal[]; progress: number; trailing?: VirtualNode
 }) {
-  const known = rows.filter(row => row.credits !== null)
   const [showStats, setShowStats] = useState(false)
-  const requestCount = rows.reduce((sum, row) => sum + row.requests, 0)
-  const maxRequests = Math.max(1, ...rows.map(row => row.requests))
-  const maxCredits = Math.max(0, ...known.map(row => row.credits!))
-  const markers = new Map<string, { row: ModelTotal; x: number; y: number; count: number }>()
-  for (const row of known) {
-    const { x, y } = relationPosition(row, maxRequests, maxCredits)
-    const key = `${x}:${y}`
-    const marker = markers.get(key)
-    if (marker) marker.count++
-    else markers.set(key, { row, x, y: y ?? 0, count: 1 })
-  }
-  const plotSummary = known.map(row => `${row.name}，${row.requests} 次请求，回传积分 ${valueText(row.credits, 4)}${row.missingCredits ? `，${row.missingCredits} 次未回传` : ""}`).join("；")
-  const accessibleSummary = `请求与积分图表，${requestCount} 次请求，${rows.length} 个模型${plotSummary ? `；${plotSummary}` : ""}`
+  const { requestCount, hasMarkers, accessibleSummary } = useMemo(() => {
+    const count = rows.reduce((sum, row) => sum + row.requests, 0)
+    const activeRows = rows.filter(row => row.requests > 0)
+    const plotSummary = activeRows.map(row => `${row.name}，${row.requests} 次请求，` +
+      (row.credits === null ? "未回传积分" : `回传积分 ${valueText(row.credits, 4)}`) +
+      (row.missingCredits ? `，${row.missingCredits} 次未回传` : "")).join("；")
+    return {
+      requestCount: count,
+      hasMarkers: activeRows.length > 0,
+      accessibleSummary: `请求与积分图表，${count} 次请求，${rows.length} 个模型${plotSummary ? `；${plotSummary}` : ""}`,
+    }
+  }, [rows])
+  if (!rows.length) return null
   const toggleStats = () => {
     const next = !showStats
     const update = () => { setShowStats(next) }
     try { void withAnimation(Animation.easeOut(0.25), update).catch(update) }
     catch { update() }
   }
-  return <VStack alignment="leading" spacing={7} padding={{ horizontal: 10, vertical: 8 }}
+  return <VStack alignment="leading" spacing={4} padding={{ horizontal: 8, vertical: 4 }}
     frame={{ maxWidth: "infinity", alignment: "leading" }} background={{ style: palette.blueWash, shape: { type: "rect", cornerRadius: layout.radius } }}>
-    <HStack spacing={5}>
-      <Image systemName="chart.xyaxis.line" font="caption2" foregroundStyle={palette.blue} accessibilityHidden />
-      <Text font="caption2" fontWeight="semibold" foregroundStyle={palette.ink} accessibilityAddTraits="isHeader">请求与积分</Text>
+    <HStack spacing={8} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+      <HStack spacing={5} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+        <Image systemName="chart.xyaxis.line" font="caption2" foregroundStyle={palette.blue} accessibilityHidden />
+        <Text font="caption2" fontWeight="semibold" foregroundStyle={palette.ink} accessibilityAddTraits="isHeader">请求与积分</Text>
+      </HStack>
+      {trailing}
     </HStack>
-    <VStack alignment="leading" spacing={5} padding={{ horizontal: 7, vertical: 6 }}
+    <VStack alignment="leading" spacing={2} padding={{ horizontal: 5, vertical: 3 }}
       frame={{ maxWidth: "infinity", alignment: "leading" }}
       background={{ style: palette.band, shape: { type: "rect", cornerRadius: layout.smallRadius } }}>
-      {rows.length > 0 && <Button buttonStyle="plain" accessibilityLabel={accessibleSummary} accessibilityValue={showStats ? "已显示具体统计" : "图表模式"}
-        accessibilityHint="切换图表中的请求次数和模型数量" action={toggleStats}>
-        <VStack alignment="leading" spacing={5} frame={{ maxWidth: "infinity", minHeight: layout.hitTarget, alignment: "leading" }} contentShape="rect">
-          {known.length > 0 && <VStack alignment="leading" spacing={4}>
-          <VStack frame={{ height: 65 }} accessibilityHidden>
-            <GeometryReader>{({ size }) => {
-              const left = 42, right = 12, top = 10, bottom = 50
-              const width = Math.max(1, size.width - left - right)
-              return <ZStack alignment="topLeading" frame={{ width: size.width, height: 65 }} accessibilityHidden>
-                <Rectangle fill={palette.edge} frame={{ width, height: 0.7 }} position={{ x: left + width / 2, y: top }} />
-                <Rectangle fill={palette.edgeStrong} frame={{ width, height: 0.7 }} position={{ x: left + width / 2, y: bottom }} />
-                <Text font="caption2" monospacedDigit foregroundStyle={palette.muted} lineLimit={1} minScaleFactor={0.6}
-                  frame={{ width: left - 6, alignment: "trailing" }} position={{ x: (left - 6) / 2, y: top }}>{maxCredits > 0 ? valueText(maxCredits, 4) : ""}</Text>
-                <Text font="caption2" monospacedDigit foregroundStyle={palette.muted} frame={{ width: left - 6, alignment: "trailing" }}
-                  position={{ x: (left - 6) / 2, y: bottom }}>0</Text>
-                <Text font="caption2" monospacedDigit foregroundStyle={palette.muted} position={{ x: left, y: 61 }}>0</Text>
-                <Text font="caption2" monospacedDigit foregroundStyle={palette.muted} position={{ x: left + width, y: 61 }}>{valueText(maxRequests, 0)}</Text>
-                {[...markers].map(([key, { row, x, y, count }]) => <ZStack key={key} frame={{ width: 18, height: 18 }}
-                  background={{ style: palette.surface, shape: { type: "rect", cornerRadius: 4 } }}
-                  scaleEffect={0.65 + progress * 0.35}
-                  position={{ x: left + x * width, y: bottom - y * (bottom - top) }}
-                  animation={{ animation: Animation.spring({ duration: 0.55, bounce: 0.18 }), value: `${key}:${progress}` }}>
-                  <BrandMark row={row} size={18} />
-                   {count > 1 && <Text font={8} fontWeight="semibold" monospacedDigit lineLimit={1}
-                    foregroundStyle={palette.ink} padding={{ horizontal: 3 }}
-                     background={{ style: palette.surface, shape: { type: "rect", cornerRadius: 4 } }} offset={{ x: 7, y: -7 }}>{count}</Text>}
-                </ZStack>)}
-              </ZStack>
-            }}</GeometryReader>
-          </VStack>
-          <HStack spacing={4}>
-            <Text font="caption2" foregroundStyle={palette.muted} frame={{ maxWidth: "infinity", alignment: "leading" }}>回传积分 ↑</Text>
-            <Text font="caption2" foregroundStyle={palette.muted}>请求次数 →</Text>
-          </HStack>
-          </VStack>}
-          <RequestDistribution rows={rows} total={requestCount} progress={progress} showStats={showStats} />
-        </VStack>
-      </Button>}
-      {markers.size < known.length && <Text font="caption2" foregroundStyle={palette.muted}>散点数字表示该位置的模型数</Text>}
-      {!known.length && (empty ?? <Text font="caption2" foregroundStyle={palette.muted}>暂无积分数据</Text>)}
-      {known.length > 0 && known.length < rows.length && <Text font="caption2" foregroundStyle={palette.muted}>{`${rows.length - known.length} 个模型缺少积分数据`}</Text>}
-      {known.some(row => row.missingCredits) && <Text font="caption2" foregroundStyle={palette.muted}>部分请求未回传积分</Text>}
+      {rows.length > 0 && <VStack alignment="leading" spacing={2} frame={hasMarkers ? { height: 168 } : { minHeight: layout.hitTarget }}
+        contentShape="rect" onTapGesture={toggleStats} accessibilityElement="ignore" accessibilityAddTraits="isButton"
+        accessibilityLabel={accessibleSummary} accessibilityValue={showStats ? "已显示具体统计" : "图表模式"}
+        accessibilityHint="切换图表中的请求次数和模型数量" accessibilityAction={toggleStats}>
+        {hasMarkers && <RelationCanvas rows={rows} progress={progress} />}
+        {hasMarkers && <HStack spacing={4}>
+          <Text font="caption2" foregroundStyle={palette.muted} frame={{ maxWidth: "infinity", alignment: "leading" }}>回传积分 ↑</Text>
+          <Text font="caption2" foregroundStyle={palette.muted}>请求次数 →</Text>
+        </HStack>}
+        <RequestDistribution rows={rows} total={requestCount} progress={progress} showStats={showStats} />
+      </VStack>}
     </VStack>
   </VStack>
 }
 
-function DailyBars({ days, totals, progress }: { days: number[]; totals: number[]; progress: number }) {
+function DailyBars({ days, totals, progress, trailing }: {
+  days: number[]; totals: number[]; progress: number; trailing?: VirtualNode
+}) {
   const max = Math.max(1, ...totals)
-  return <VStack alignment="leading" spacing={4} padding={{ horizontal: 10, vertical: 8 }}
+  return <VStack alignment="leading" spacing={6} padding={{ horizontal: 10, vertical: 8 }}
     frame={{ maxWidth: "infinity", alignment: "leading" }} background={{ style: palette.orangeWash, shape: { type: "rect", cornerRadius: layout.radius } }}>
-    <Text font="caption2" fontWeight="semibold" foregroundStyle={palette.ink} accessibilityAddTraits="isHeader">每日请求柱状图</Text>
+    <HStack spacing={8} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+      <VStack alignment="leading" spacing={3} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+        <HStack spacing={5}>
+          <Text font="caption2" fontWeight="semibold" foregroundStyle={palette.ink} accessibilityAddTraits="isHeader">每日请求柱状图</Text>
+        </HStack>
+      </VStack>
+      {trailing}
+    </HStack>
     <HStack spacing={3}>
-      {days.map((day, index) => <VStack key={day} spacing={2} frame={{ maxWidth: "infinity" }} accessibilityElement="ignore"
-        accessibilityLabel={`${chinaDate(day)}，${totals[index]} 次请求`}>
-        <ZStack alignment="bottom" frame={{ maxWidth: "infinity", height: 34 }} accessibilityHidden>
-          <RoundedRectangle cornerRadius={3} fill={palette.well} frame={{ width: 14, height: 34 }} />
-          {totals[index] > 0 && <RoundedRectangle cornerRadius={3} fill={palette.chartBlue}
-            frame={{ width: 14, height: Math.max(2, 34 * totals[index] / max) }}
-            scaleEffect={{ x: 1, y: Math.max(0.03, progress), anchor: "bottom" }}
-            animation={{ animation: Animation.easeOut(0.55), value: `${totals[index]}:${max}:${progress}` }} />}
-        </ZStack>
-        <DailyLabel day={day} count={totals[index]} compact={days.length > 4} />
-      </VStack>)}
+      {days.map((day, index) => {
+        const delay = index * 0.045
+        return <VStack key={day} spacing={2} frame={{ maxWidth: "infinity" }} accessibilityElement="ignore"
+          accessibilityLabel={`${chinaDate(day)}，${totals[index]} 次请求`}>
+          <ZStack alignment="bottom" frame={{ maxWidth: "infinity", height: 34 }} accessibilityHidden>
+            <RoundedRectangle cornerRadius={3} fill={palette.well} frame={{ width: 14, height: 34 }}
+              opacity={progress} animation={{ animation: Animation.easeOut(0.32).delay(delay), value: progress }} />
+            {totals[index] > 0 && <RoundedRectangle cornerRadius={3} fill={palette.chartBlue}
+              frame={{ width: 14, height: Math.max(2, 34 * totals[index] / max) }}
+              scaleEffect={{ x: 1, y: 0.04 + progress * 0.96, anchor: "bottom" }}
+              animation={{ animation: Animation.spring({ duration: 0.62, bounce: 0.16 }).delay(delay), value: `${totals[index]}:${max}:${progress}` }} />}
+          </ZStack>
+          <DailyLabel day={day} count={totals[index]} compact={days.length > 4} />
+        </VStack>
+      })}
     </HStack>
   </VStack>
 }

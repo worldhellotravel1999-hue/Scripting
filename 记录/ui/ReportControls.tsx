@@ -3,11 +3,12 @@ import { gatewayState, serviceAddress, serviceDefaultHost, setGlobalServiceEnabl
 import { addressHost, listenPort, setAddressHost, setListenPort } from "../local/store"
 import { saveUiPreferences, uiPreferences } from "../local/uiPreferences"
 import { ActionButton, IconAction, PressButton } from "./ActionControls"
-import { Hairline, layout, palette, ReportHeader, Surface } from "./DashboardTheme"
+import { Hairline, layout, palette, ReportHeader } from "./DashboardTheme"
 import { alertError } from "./Shared"
 
 type ConnectionSettings = { host: string; portText: string; lan: boolean }
-const lanWarning = "局域网使用明文 HTTP 且无鉴权，仅在可信网络开启。"
+const lanWarning = "局域网明文无鉴权，仅限可信网络"
+const lanShort = "局域网明文无鉴权"
 const codeAddress = { light: "#1F6796", dark: "#8DD5FF" } as const
 const codeNumber = { light: "#A65225", dark: "#FFB878" } as const
 const connectionFontSize = 13
@@ -63,7 +64,7 @@ export function useServiceControl(onChanged: () => void) {
       const current = gatewayState()
       const oldHost = addressHost("")
       const oldPort = listenPort()
-      const restart = current.running && (current.port !== port || current.lan !== lan)
+      const restart = current.running && current.port !== port
       try {
         if (host.trim() !== oldHost) setAddressHost(host)
         if (port !== oldPort) setListenPort(port)
@@ -129,17 +130,20 @@ function ConnectionFields({ control, draft, edits, onHost, onPort, onLan, onSubm
         <HStack alignment="firstTextBaseline" spacing={8} frame={connectionValueFrame}>
           <Text font={connectionFontSize} fontDesign="monospaced" foregroundStyle={lan ? palette.green : palette.muted}
             underline="secondaryLabel">{lan ? "1" : "0"}</Text>
-          <Text font={11} foregroundStyle={palette.muted} opacity={0.85} accessibilityHidden># 0 关闭 · 1 开启</Text>
+          <Text font={11} foregroundStyle={palette.muted} opacity={0.85} lineLimit={1} accessibilityHidden># 0 关闭 · 1 开启</Text>
         </HStack>
       </ServiceRow>
     </PressButton>
     <Hairline />
-    {service.running && listenerChanged && <Text font="caption2" foregroundStyle={palette.muted}
-      padding={{ vertical: 6 }}>提交后将重启服务</Text>}
+    {service.running && listenerChanged && <Text font="caption2" foregroundStyle={palette.muted} lineLimit={1}
+      padding={{ vertical: 4 }}>提交后重启生效</Text>}
   </VStack>
 }
 
-export function ServiceControl({ control, accountsLink }: { control: ServiceState; accountsLink: VirtualNode }) {
+export function ServiceControl({ control, accountsLink, demoMode = false, hasRealData = true, onExitDemo, onEnterDemo }: {
+  control: ServiceState; accountsLink?: VirtualNode; demoMode?: boolean; hasRealData?: boolean
+  onExitDemo?: () => void; onEnterDemo?: () => void
+}) {
   const { service, busy, toggle, save, applyLan, baseURL, minimize } = control
   const [expanded, setExpanded] = useState(() => uiPreferences().serviceSettingsExpanded)
   // 草稿放在这个常驻组件里：收起连接设置只是隐藏表单，草稿不再随组件卸载而丢失。
@@ -149,7 +153,11 @@ export function ServiceControl({ control, accountsLink }: { control: ServiceStat
   const statusInk = busy ? palette.blue : service.running ? palette.green : palette.muted
   const scope = service.lan ? "局域网访问" : "仅本机访问"
   const controlsTitle = service.running ? "停止服务" : "启动服务"
-  const notices = [service.lan ? lanWarning : "", service.lastError, service.activityIssue, service.running ? service.backgroundIssue : ""].filter(Boolean)
+  const runtimeIssues = [service.running ? service.backgroundIssue : "", service.activityIssue].filter(Boolean)
+  const notice = service.lastError
+    ? service.lastError.replace(/\s+/g, " ").trim()
+    : [service.lan ? (runtimeIssues.length ? lanShort : lanWarning) : "", ...runtimeIssues]
+      .filter(Boolean).join(" · ")
   const setSettingsExpanded = (value: boolean) => {
     setExpanded(value)
     saveUiPreferences({ serviceSettingsExpanded: value })
@@ -158,6 +166,11 @@ export function ServiceControl({ control, accountsLink }: { control: ServiceStat
   const editHost = (value: string) => { setEdits(current => ({ ...current, host: true })); setDraft(current => ({ ...current, host: value })) }
   const editPort = (value: string) => { setEdits(current => ({ ...current, port: true })); setDraft(current => ({ ...current, portText: value })) }
   const changeLan = (value: boolean) => applyLan(value)
+  async function toggleService() {
+    if (service.running) { await toggle(false); return }
+    if (!hasRealData) { onEnterDemo?.(); return }
+    await toggle(true)
+  }
   async function submit() {
     if (busy) return
     const host = edits.host ? draft.host : control.host
@@ -179,50 +192,50 @@ export function ServiceControl({ control, accountsLink }: { control: ServiceStat
     <VStack alignment="leading" spacing={4}>
       <Text font="caption2" foregroundStyle={palette.muted}>Base URL</Text>
       <Text font="caption" fontDesign="monospaced" foregroundStyle={codeAddress}
-        fixedSize={{ horizontal: false, vertical: true }}>{baseURL}</Text>
+        lineLimit={1} minScaleFactor={0.78} truncationMode="middle">{baseURL}</Text>
     </VStack>
   </VStack>
 
-  return <Surface radius={layout.reportRadius}>
-    <VStack alignment="leading" spacing={12} padding={{ horizontal: layout.gutter, vertical: 14 }}
-      onAppear={() => setExpanded(uiPreferences().serviceSettingsExpanded)}
-      onDisappear={collapseSettings}>
-      <ReportHeader title="服务概览" icon="server.rack" trailing={accountsLink} />
-      <VStack alignment="leading" spacing={2} padding={{ horizontal: 10, vertical: 6 }}
-        frame={{ maxWidth: "infinity", alignment: "leading" }} background={{ style: palette.greenWash, shape: { type: "rect", cornerRadius: layout.radius } }}>
-        <HStack spacing={8} padding={{ horizontal: 7 }}>
-          <HStack spacing={5} frame={{ maxWidth: "infinity", alignment: "leading" }}>
-            <Image systemName="network" font="caption2" foregroundStyle={palette.green} accessibilityHidden />
-            <Text font="caption2" fontWeight="semibold" foregroundStyle={palette.ink} accessibilityAddTraits="isHeader">HTTP API 服务</Text>
-          </HStack>
-          {minimize && service.running && <IconAction title="收起界面" icon="rectangle.compress.vertical" disabled={busy} action={minimize} />}
-          <ActionButton title={controlsTitle} icon={service.running ? "stop.fill" : "play.fill"}
-            kind={service.running ? "danger" : "primary"} accent="green" iconOnly busy={busy} action={() => toggle(!service.running)} />
+  return <VStack alignment="leading" spacing={12} padding={{ horizontal: layout.gutter, top: 14 }}
+    onAppear={() => { if (!demoMode) setExpanded(uiPreferences().serviceSettingsExpanded) }}
+    onDisappear={demoMode ? undefined : collapseSettings}>
+    <ReportHeader title={demoMode ? "本地演示数据" : "服务概览"} icon={demoMode ? "sparkles" : "server.rack"} trailing={accountsLink} />
+    <VStack alignment="leading" spacing={2} padding={{ horizontal: layout.serviceBandInset, vertical: 6 }}
+      frame={{ maxWidth: "infinity", alignment: "leading" }} background={{ style: palette.greenWash, shape: { type: "rect", cornerRadius: layout.radius } }}>
+      <HStack spacing={8} padding={{ horizontal: layout.serviceRowInset }}>
+        <HStack spacing={5} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+          <Image systemName="network" font="caption2" foregroundStyle={palette.green} accessibilityHidden />
+          <Text font="caption2" fontWeight="semibold" foregroundStyle={palette.ink} accessibilityAddTraits="isHeader">{demoMode ? "HTTP API 服务 · 只读" : "HTTP API 服务"}</Text>
         </HStack>
-        <VStack alignment="leading" spacing={0} frame={{ maxWidth: "infinity", alignment: "leading" }}
-          background={{ style: palette.band, shape: { type: "rect", cornerRadius: layout.smallRadius } }}>
-          <VStack spacing={0} contextMenu={{ menuItems: <Group>
-            <Button title="复制 Base URL" systemImage="doc.on.doc" action={() => Pasteboard.setString(baseURL)} />
-          </Group> }}>
-            <PressButton title="连接设置" value={`${expanded ? "已展开" : "已折叠"}，${status}，${scope}，Base URL ${baseURL}`}
-              hint={expanded ? "点按收起" : "点按展开"} disabled={busy}
-              action={() => animateSettings(() => setSettingsExpanded(!expanded))}>
-              {addressSummary}
-            </PressButton>
-          </VStack>
-          {expanded && <VStack alignment="leading" spacing={0} padding={{ horizontal: 7 }} frame={{ maxWidth: "infinity", alignment: "leading" }}>
-            <Hairline />
-            <ConnectionFields control={control} draft={draft} edits={edits} onHost={editHost} onPort={editPort}
-              onLan={changeLan} onSubmit={submit} />
-          </VStack>}
+        {minimize && service.running && <IconAction title="收起界面" icon="rectangle.compress.vertical" disabled={busy} action={minimize} />}
+        {demoMode
+          ? <ActionButton title="退出演示" icon="xmark" kind="quiet" iconOnly action={() => onExitDemo?.()} />
+          : <ActionButton title={controlsTitle} icon={service.running ? "stop.fill" : "play.fill"}
+            kind={service.running ? "danger" : "primary"} accent="green" iconOnly busy={busy} action={toggleService} />}
+      </HStack>
+      <VStack alignment="leading" spacing={0} frame={{ maxWidth: "infinity", alignment: "leading" }}
+        background={{ style: palette.band, shape: { type: "rect", cornerRadius: layout.smallRadius } }}>
+        <VStack spacing={0} contextMenu={{ menuItems: <Group>
+          <Button title="复制 Base URL" systemImage="doc.on.doc" action={() => Pasteboard.setString(baseURL)} />
+        </Group> }}>
+          <PressButton title="连接设置" value={`${expanded && !demoMode ? "已展开" : "已折叠"}，${status}，${scope}，Base URL ${baseURL}`}
+            hint={demoMode ? "退出演示后可修改" : expanded ? "点按收起" : "点按展开"} disabled={busy || demoMode}
+            action={() => animateSettings(() => setSettingsExpanded(!expanded))}>
+            {addressSummary}
+          </PressButton>
         </VStack>
-        {notices.length > 0 && <HStack alignment="top" spacing={6} padding={{ top: 4, bottom: 2 }}>
-          <Image systemName="exclamationmark.triangle" font="caption" foregroundStyle={palette.orange} accessibilityHidden />
-          <Text font="caption" foregroundStyle={palette.orange} fixedSize={{ horizontal: false, vertical: true }}>
-            {notices.join("\n")}
-          </Text>
-        </HStack>}
+        {expanded && !demoMode && <VStack alignment="leading" spacing={0} padding={{ horizontal: 7 }} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+          <Hairline />
+          <ConnectionFields control={control} draft={draft} edits={edits} onHost={editHost} onPort={editPort}
+            onLan={changeLan} onSubmit={submit} />
+        </VStack>}
       </VStack>
+      {notice !== "" && <HStack alignment="center" spacing={5} padding={{ horizontal: layout.serviceRowInset, top: 3, bottom: 1 }}>
+        <Image systemName="exclamationmark.triangle" font="caption2" foregroundStyle={palette.orange} accessibilityHidden />
+        <Text font="caption2" foregroundStyle={palette.orange} lineLimit={1} minScaleFactor={0.8} truncationMode="tail">
+          {notice}
+        </Text>
+      </HStack>}
     </VStack>
-  </Surface>
+  </VStack>
 }

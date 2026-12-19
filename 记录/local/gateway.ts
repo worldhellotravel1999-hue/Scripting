@@ -19,7 +19,12 @@ let backgroundIssue = ""
 let activityIssue = ""
 let lastError = ""
 const listeners = new Set<() => void>()
-const notify = () => { for (const listener of listeners) listener() }
+const notify = () => {
+  for (const listener of [...listeners]) {
+    try { listener() }
+    catch (error) { console.warn("HTTP 服务状态通知失败", error) }
+  }
+}
 let globalSwitchQueue: Promise<void> = Promise.resolve()
 
 // Explicit user choice only; internal restarts and lifecycle cleanup use start/stopGateway.
@@ -58,6 +63,8 @@ export function setLanEnabled(value: boolean) {
   if (!Storage.set(LAN, value)) throw new Error("局域网设置保存失败")
   // Storage 回盘是异步的，界面必须立刻反映出用户刚选的开关，否则收起再展开会读回旧值。
   lanCache = value
+  server?.setLan(value)
+  if (server?.running) void refreshBackgroundService()
   notify()
 }
 
@@ -87,13 +94,28 @@ async function refreshBackgroundService(): Promise<void> {
   try { await action } finally { refreshingBackground = null }
 }
 
+type BackgroundKeeperState = Awaited<ReturnType<typeof BackgroundKeeper.getState>>
+
+// isActive describes app-wide audio, not this script's request. Use the script's own audio mode.
+export function resolveBackgroundService(state: BackgroundKeeperState) {
+  const audio = state.modeStates.audio
+  const holdsAudio = state.requested && (state.requestedMode === "audio" || state.requestedMode === "audioAndLocation")
+  const active = holdsAudio && state.activeModes.includes("audio") && audio.status === "active"
+  const starting = holdsAudio && audio.status === "starting"
+  if (active || starting) return { keptAlive: true, backgroundIssue: "" }
+  const failure = audio.lastFailure?.trim() || state.lastFailure?.trim() || ""
+  const backgroundIssue = failure || (audio.status === "interrupted" ? "后台保活已中断"
+    : audio.status === "unavailable" ? "不支持后台保活" : "后台保活未开启")
+  return { keptAlive: false, backgroundIssue }
+}
+
 async function updateBackgroundService(): Promise<void> {
   if (!server?.running) return
   try {
-    const requested = await BackgroundKeeper.keepAlive()
-    const state = await BackgroundKeeper.getState()
-    keptAlive = requested && state.requested && state.isActive
-    backgroundIssue = keptAlive ? "" : state.lastFailure ?? "系统未启动后台保活"
+    await BackgroundKeeper.keepAlive()
+    const status = resolveBackgroundService(await BackgroundKeeper.getState())
+    keptAlive = status.keptAlive
+    backgroundIssue = status.backgroundIssue
   } catch (error) {
     keptAlive = false
     backgroundIssue = error instanceof Error ? error.message : String(error)
@@ -101,8 +123,8 @@ async function updateBackgroundService(): Promise<void> {
   try {
     activityActive = await showServiceActivity(serviceActivityState(keptAlive))
     activityIssue = !keptAlive || activityActive ? "" : serviceActivityDismissed()
-      ? "实时活动此前已被移除，本次不再显示；重启脚本后可重新创建"
-      : "系统未允许显示实时活动，请在系统设置中开启后重启脚本"
+      ? "实时活动已关闭"
+      : "实时活动未开启"
   } catch (error) {
     activityActive = false
     activityIssue = error instanceof Error ? error.message : String(error)
@@ -110,43 +132,74 @@ async function updateBackgroundService(): Promise<void> {
   notify()
 }
 
-const errorBody = (status: number, message: string) => ({ error: { message, type: status === 401 ? "authentication_error" : status >= 500 ? "api_error" : "invalid_request_error" } })
+const errorBody = (status: number, message: string) => ({
+  error: {
+    message,
+    type: status === 401 ? "authentication_error" : status === 429 ? "rate_limit_error" : status >= 500 ? "api_error" : "invalid_request_error",
+    ...(status === 429 ? { code: "rate_limit_exceeded" } : status === 401 ? { code: "authentication_error" } : {}),
+  },
+})
+
+function errorStatus(error: unknown, message: string): number {
+  if (message.includes("没有可用账号")) return 503
+  if (error instanceof ChatUpstreamError) {
+    if (error.status === 429) return 429
+    if (error.status === 401) return 401
+    return 502
+  }
+  return 400
+}
+
+function responsesErrorCode(error: unknown): string {
+  if (error instanceof ChatUpstreamError) {
+    if (error.status === 429) return "rate_limit_exceeded"
+    if (error.status === 401) return "authentication_error"
+  }
+  return "server_error"
+}
 
 // 客户端常把 Base URL 填成 .../v1 后仍自行拼接 /v1/chat/completions，或带上尾斜杠、重复斜杠。
 // 这些都应落到同一路由，而不是回 404，否则只会看到“路径不存在”却无从判断原因。
 function routePath(raw: string): string {
   let path = raw.replace(/\/{2,}/g, "/")
   if (path.length > 1) path = path.replace(/\/+$/, "")
-  path = path.replace(/^\/v1\/v1(?=\/)/, "/v1")
-  if (path === "/chat\/completions" || path === "/models" || path === "/responses") path = `/v1${path}`
+  path = path.replace(/^(?:\/v1){2,}(?=\/)/, "/v1")
+  if (path === "/chat/completions" || path === "/models" || path === "/responses" || path.startsWith("/responses/")) path = `/v1${path}`
   return path
 }
 
 // Scripting 内置 Agent 在服务商类型选 openAIResponses 时只发 POST /v1/responses。
 // 这里把 Responses 请求翻译成内部 chat 请求，再把结果编码回 Responses 格式，
 // 让「能加载模型」的服务商也能真正对话。
+async function withSseHeartbeat<T>(reply: HttpReply, task: () => Promise<T>): Promise<T> {
+  await reply.startEvents()
+  const heartbeat = setInterval(() => {
+    if (!reply.signal.aborted) void reply.comment().catch(() => {})
+  }, 10_000)
+  try { return await task() }
+  finally { clearInterval(heartbeat) }
+}
+
 async function handleResponses(request: HttpInput, reply: HttpReply, payload: Record<string, unknown>): Promise<void> {
   const previous = previousMessages(typeof payload.previous_response_id === "string" ? payload.previous_response_id : "")
   const { chat: converted, historyMessages } = toChatRequest(payload, previous)
   const model = typeof payload.model === "string" ? payload.model : ""
   if (payload.stream === true) {
-    await reply.startEvents()
-    const heartbeat = setInterval(() => {
-      if (!reply.signal.aborted) void reply.comment().catch(() => {})
-    }, 15_000)
     const encoder = new ResponsesStream(model, historyMessages)
     try {
-      for (const event of encoder.start()) await reply.namedEvent(event.name, event.data)
-      const result = await streamChat(converted, async event => {
-        for (const item of encoder.delta(event)) await reply.namedEvent(item.name, item.data)
-      }, reply.signal)
-      for (const item of encoder.finish(result.usage)) await reply.namedEvent(item.name, item.data)
+      await withSseHeartbeat(reply, async () => {
+        for (const event of encoder.start()) await reply.namedEvent(event.name, event.data)
+        const result = await streamChat(converted, async event => {
+          for (const item of encoder.delta(event)) await reply.namedEvent(item.name, item.data)
+        }, reply.signal)
+        for (const item of encoder.finish(result.usage)) await reply.namedEvent(item.name, item.data)
+      })
     } catch (error) {
       if (!reply.signal.aborted) {
         const message = error instanceof Error ? error.message : String(error)
-        for (const item of encoder.fail(message)) await reply.namedEvent(item.name, item.data).catch(() => {})
+        for (const item of encoder.fail(message, responsesErrorCode(error))) await reply.namedEvent(item.name, item.data).catch(() => {})
       }
-    } finally { clearInterval(heartbeat) }
+    } finally { encoder.cancel() }
     await reply.endEvents(false)
     return
   }
@@ -167,7 +220,7 @@ async function handleApi(request: HttpInput, reply: HttpReply): Promise<void> {
         catch (error) { if (!modelCatalog().length) throw error }
       }
       const ids = modelIds(accountRotationEnabled() ? undefined : fixedAccountUid())
-      return reply.json(200, { object: "list", data: ids.map(id => ({ id, object: "model", owned_by: id.startsWith("cn:") ? "Workbuddy" : "Workbuddy AI" })) })
+      return reply.json(200, { object: "list", data: ids.map(id => ({ id, object: "model", owned_by: id.startsWith("codebuddy:") ? "Codebuddy" : id.startsWith("cn:") ? "Workbuddy" : "Workbuddy AI" })) })
     } catch (error) { return reply.json(502, errorBody(502, error instanceof Error ? error.message : String(error))) }
   }
   if (path !== "/v1/chat/completions" && path !== "/v1/responses" && !path.startsWith("/v1/responses/")) {
@@ -191,32 +244,28 @@ async function handleApi(request: HttpInput, reply: HttpReply): Promise<void> {
     catch (error) {
       if (reply.signal.aborted) return
       const message = error instanceof Error ? error.message : String(error)
-      const status = message.includes("没有可用账号") ? 503 : error instanceof ChatUpstreamError ? 502 : 400
+      const status = errorStatus(error, message)
       return reply.json(status, errorBody(status, message))
     }
   }
   try {
     if (payload.stream === true) {
-      await reply.startEvents()
-      const heartbeat = setInterval(() => {
-        if (!reply.signal.aborted) void reply.comment().catch(() => {})
-      }, 15_000)
-      try {
+      await withSseHeartbeat(reply, async () => {
         const includeUsage = (payload.stream_options as { include_usage?: boolean } | undefined)?.include_usage === true
         const result = await streamChat(payload, event => reply.event(includeUsage ? { ...event, usage: null } : event), reply.signal)
         const usage = chatUsageChunk(result, includeUsage)
         if (usage) await reply.event(usage)
-      } finally { clearInterval(heartbeat) }
+      })
       await reply.endEvents()
     } else await reply.json(200, await completeChat(payload, undefined, "main", reply.signal))
   } catch (error) {
     if (reply.signal.aborted) return
     const message = error instanceof Error ? error.message : String(error)
+    const status = errorStatus(error, message)
     if (reply.headersSent) {
-      await reply.event(errorBody(502, message))
+      await reply.event(errorBody(status, message))
       await reply.endEvents()
     } else {
-      const status = message.includes("没有可用账号") ? 503 : error instanceof ChatUpstreamError ? 502 : 400
       await reply.json(status, errorBody(status, message))
     }
   }
@@ -267,7 +316,7 @@ async function closeGateway(): Promise<void> {
   finally {
     server = null
     try {
-      activityIssue = await endServiceActivity(finalState) ? "" : "实时活动未能结束，重新打开脚本时会重试"
+      activityIssue = await endServiceActivity(finalState) ? "" : "实时活动未结束"
     } catch (error) { activityIssue = error instanceof Error ? error.message : String(error) }
     try { await BackgroundKeeper.stopKeepAlive() }
     catch (error) { backgroundIssue = error instanceof Error ? error.message : String(error) }
@@ -300,7 +349,7 @@ export async function restoreGateway(): Promise<void> {
       catch (error) { activityIssue = error instanceof Error ? error.message : String(error); notify() }
       return
     }
-    try { activityIssue = await endServiceActivity(serviceActivityState(false)) ? "" : "实时活动未能结束" }
+    try { activityIssue = await endServiceActivity(serviceActivityState(false)) ? "" : "实时活动未结束" }
     catch (error) { activityIssue = error instanceof Error ? error.message : String(error) }
     notify()
     return

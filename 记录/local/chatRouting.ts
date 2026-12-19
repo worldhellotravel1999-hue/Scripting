@@ -7,6 +7,7 @@ const bindings = new Map<string, { uid: string; touchedAt: number }>()
 const conversationIds = new Map<string, { id: string; touchedAt: number }>()
 const SESSION_TTL = 30 * 60_000
 const MAX_BINDINGS = 512
+const utf8Encoder = new TextEncoder()
 
 const textField = (value: unknown) => typeof value === "string" ? value.trim() : ""
 const objectField = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -22,7 +23,7 @@ function contentSignature(content: unknown): string {
 }
 
 async function digest(value: string): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)))
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", utf8Encoder.encode(value)))
 }
 
 function hex(bytes: Uint8Array): string {
@@ -61,6 +62,7 @@ export function boundAccount(key: string): string {
   if (!entry) return ""
   if (Date.now() - entry.touchedAt > SESSION_TTL) { bindings.delete(key); return "" }
   entry.touchedAt = Date.now()
+  bindings.delete(key); bindings.set(key, entry)
   return entry.uid
 }
 
@@ -90,6 +92,7 @@ export function generatedConversationId(uid: string, source: string): string {
   const existing = conversationIds.get(key)
   if (existing && now - existing.touchedAt < SESSION_TTL) {
     existing.touchedAt = now
+    conversationIds.delete(key); conversationIds.set(key, existing)
     return existing.id
   }
   if (conversationIds.size >= MAX_BINDINGS) {

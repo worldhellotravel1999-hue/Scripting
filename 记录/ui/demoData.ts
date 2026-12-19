@@ -1,32 +1,64 @@
 import type { Account, ModelEntry, RequestRecord } from "../local/store"
-import { chinaDate, dayMillis } from "./modelUsageVisuals"
+import type { CheckinCalendarData } from "../local/upstream"
+import { chinaDate, dayMillis } from "../local/usageArchive"
+import { calendarDates } from "./calendarLayout"
 
-export type DemoReport = { entries: RequestRecord[]; catalog: ModelEntry[]; items: Account[] }
+export type DemoReport = {
+  entries: RequestRecord[]; catalog: ModelEntry[]; items: Account[]
+  calendar: { uid: string; data: CheckinCalendarData }[]
+}
 
-/** Local-only data for previewing the usage surface before requests exist. */
+// The directory, account details and charts share the same model routes and request history.
 export function demoReport(now: number): DemoReport {
-  const models = ["cn:glm-5.2", "cn:deepseek-v4.1", "global:kimi-k3"]
-  const uids = ["demo-cn-01", "demo-cn-02", "demo-global-01"]
-  const counts = [[1, 0, 2], [4, 1, 1], [1, 0, 0], [3, 5, 1], [6, 2, 0], [4, 4, 2], [7, 3, 2]]
-  return {
-    items: [
-      { uid: uids[0], nickname: "演示账号 A", site: "cn", enterpriseId: "", credits: 8420,
-        updatedAt: now, balanceHistory: Array.from({ length: 7 }, (_, index) => ({
-          day: chinaDate(now - (6 - index) * dayMillis), at: now - (6 - index) * dayMillis,
-          credits: [10420, 10180, 9840, 9560, 9140, 8820, 8420][index],
-        })) },
-      { uid: uids[1], nickname: "演示账号 B", site: "cn", enterpriseId: "", credits: 3210 },
-      { uid: uids[2], nickname: "演示账号 C", site: "intl", enterpriseId: "", credits: 5400 },
-    ],
-    catalog: [
-      { id: "glm-5.2", name: "GLM-5.2", realm: "cn", uids: [uids[0]] },
-      { id: "deepseek-v4.1", name: "DeepSeek V4.1", realm: "cn", uids: [uids[1]] },
-      { id: "kimi-k3", name: "Kimi K3", realm: "global", uids: [uids[2]] },
-    ],
-    entries: counts.flatMap((day, offset) => day.flatMap((count, model) => Array.from({ length: count }, (_, index) => ({
-      at: now - (counts.length - 1 - offset) * dayMillis, model: models[model],
-      ok: model !== 1 || index % 4 !== 2, tokens: 1200 + index * 210, durationMs: 760 + index * 120,
-      creditsSpent: [0.18, 0.76, 0.45][model] + index * 0.015, cacheHitTokens: 300 + index * 30, cacheMissTokens: 600 + index * 45,
-    })))),
+  const day = chinaDate(now)
+  const dates = calendarDates(day)
+  const items: Account[] = [
+    { uid: "demo-cn-01", nickname: "A · 演示账号", site: "cn", enterpriseId: "", credits: 8420, total: 12000, checkedIn: day },
+    { uid: "demo-cn-02", nickname: "B · 演示账号", site: "cn", enterpriseId: "", credits: 3210, total: 10000 },
+    { uid: "demo-global-01", nickname: "C · 演示账号", site: "intl", enterpriseId: "", credits: 5400, total: 8000 },
+    { uid: "demo-code-01", nickname: "D · 演示账号", site: "raccoon", enterpriseId: "", credits: 1860, total: 3000, checkedIn: day },
+    { uid: "demo-code-02", nickname: "E · 演示账号", site: "raccoon", enterpriseId: "", credits: 760, total: 2000 },
+  ]
+  const calendar: DemoReport["calendar"] = []
+  items.forEach((item, index) => {
+    item.updatedAt = now
+    item.balanceHistory = Array.from({ length: 7 }, (_, i) => {
+      const at = now - (6 - i) * dayMillis
+      return { day: chinaDate(at), at, credits: item.credits! + [2000, 1760, 1420, 1140, 720, 400, 0][i] / (index + 1) }
+    })
+    if (item.site === "raccoon") {
+      item.checkinDays = dates.filter((date, i) => date < day && (i + index) % 4 < 2)
+    } else if (item.site === "cn") {
+      calendar.push({ uid: item.uid, data: { heatmap: dates.map((date, i) => ({
+        date, score: date <= day && (date === day || (i + index) % 5 < 3) ? 1 : 0,
+      })) } })
+    }
+  })
+
+  const catalog: ModelEntry[] = []
+  const entries: RequestRecord[] = []
+  function addModel(id: string, name: string, owner: Account, counts: number[], cost: number) {
+    const realm = owner.site === "raccoon" ? "raccoon" : owner.site === "cn" ? "cn" : "global"
+    const model = `${realm === "raccoon" ? "codebuddy" : realm}:${id}`
+    catalog.push({ id, name, realm, uids: [owner.uid] })
+    counts.forEach((count, offset) => {
+      for (let i = 0; i < count; i++) entries.push({
+        at: now - (counts.length - 1 - offset) * dayMillis, model, accountUid: owner.uid,
+        ok: id !== "deepseek-v4.1" || i % 4 !== 2, tokens: 1200 + i * 210, durationMs: 760 + i * 120,
+        creditsSpent: cost + i * 0.015, cacheHitTokens: 300 + i * 30, cacheMissTokens: 600 + i * 45,
+      })
+    })
   }
+  const [a, b, c, d, e] = items
+  addModel("glm-5.2", "GLM-5.2", a, [1, 4, 1, 3, 6, 4, 7], 0.18)
+  addModel("qwen3-max", "Qwen3 Max", a, [0, 2, 1, 0, 2, 1, 2], 0.26)
+  addModel("deepseek-v4.1", "DeepSeek V4.1", b, [0, 1, 0, 5, 2, 4, 3], 0.76)
+  addModel("doubao-pro", "Doubao Pro", b, [1, 0, 2, 0, 1, 0, 1], 0.14)
+  addModel("kimi-k3", "Kimi K3", c, [2, 1, 0, 1, 0, 2, 2], 0.45)
+  addModel("gemini-2.5-pro", "Gemini 2.5 Pro", c, [0, 1, 0, 2, 0, 1, 1], 0.54)
+  addModel("qwen3-coder", "Qwen3 Coder", d, [2, 3, 1, 2, 4, 2, 5], 0.32)
+  addModel("deepseek-v3", "DeepSeek V3", d, [0, 2, 1, 0, 2, 0, 1], 0.22)
+  addModel("glm-4.6", "GLM-4.6", e, [1, 0, 1, 0, 1, 3, 2], 0.21)
+  addModel("kimi-k2", "Kimi K2", e, [1, 0, 0, 1, 2, 0, 1], 0.39)
+  return { items, calendar, catalog, entries: entries.sort((left, right) => left.at - right.at) }
 }

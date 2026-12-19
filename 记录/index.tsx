@@ -2,7 +2,7 @@ import { LiveActivity, Navigation, Script } from "scripting"
 import { currentServiceRunId, gatewayState, restoreGateway, stopGateway } from "./local/gateway"
 import { forgetEndedServiceActivity } from "./local/serviceActivity"
 import { clearPendingStop, pendingStopId, serviceActivityRef } from "./local/serviceControl"
-import { compactUsageHistory, migrateCredentialKeys } from "./local/store"
+import { compactUsageHistory, flushUsageRecords, migrateCredentialKeys } from "./local/store"
 import { App } from "./ui/App"
 
 async function run() {
@@ -17,6 +17,7 @@ async function run() {
       clearPendingStop(runId)
     } catch (error) { console.error("HTTP 服务停止时清理失败", error) }
     finally {
+      flushUsageRecords()
       LiveActivity.removeActivityUpdateListener(onActivityUpdate)
       Script.exit()
     }
@@ -36,6 +37,7 @@ async function run() {
     if (state === "ended" || state === "dismissed") await exitAfterActivityEnds(pending, ref.activityId)
     return true
   }
+  let removeResume: (() => void) | undefined
   LiveActivity.addActivityUpdateListener(onActivityUpdate)
   try {
     try {
@@ -44,19 +46,22 @@ async function run() {
     } catch (error) {
       await Dialog.alert({ title: "钥匙串暂不可用", message: error instanceof Error ? error.message : String(error) })
     }
-    Script.onResume(() => { void (async () => {
-      if (await checkPendingStop()) return
-      await restoreGateway()
-      if (Script.supportsMinimization()) Script.enableMinimize(gatewayState().running)
+    removeResume = Script.onResume(() => { void (async () => {
+      try {
+        if (await checkPendingStop()) return
+        await restoreGateway()
+        if (Script.supportsMinimization()) Script.enableMinimize(gatewayState().running)
+      } catch (error) { console.warn("恢复 HTTP 服务失败", error) }
     })() })
     if (!await checkPendingStop()) await restoreGateway()
     compactUsageHistory()
     if (Script.supportsMinimization()) Script.enableMinimize(gatewayState().running)
     await Navigation.present(<App />)
   } finally {
+    removeResume?.()
     LiveActivity.removeActivityUpdateListener(onActivityUpdate)
     try { await stopGateway() }
-    finally { Script.exit() }
+    finally { flushUsageRecords(); Script.exit() }
   }
 }
 
