@@ -107,7 +107,7 @@ export function normalizeAvatarUrl(value: unknown): string | undefined {
   return undefined
 }
 
-const STORAGE_CACHE_TTL_MS = 5_000
+const STORAGE_CACHE_TTL_MS = 30_000
 let accountsCache: { cachedAt: number; value: Account[] } | null = null
 let catalogCache: { cachedAt: number; value: ModelEntry[] } | null = null
 let recordsCache: { cachedAt: number; value: RequestRecord[] } | null = null
@@ -925,7 +925,7 @@ export function saveModelCatalog(entries: ModelEntry[], source = accounts()) {
 export function modelIds(onlyUid?: string): string[] {
   const catalog = modelCatalog()
   const active = new Set(accounts().filter(item => item.enabled !== false && (onlyUid === undefined || item.uid === onlyUid)).map(item => `${item.uid}:${item.site === "raccoon" ? "raccoon" : item.site === "cn" ? "cn" : "global"}`))
-  return catalog.filter(item => item.uids.some(uid => active.has(`${uid}:${item.realm}`))).map(item => `${item.realm === "raccoon" ? "codebuddy" : item.realm}:${item.id}`)
+  return catalog.filter(item => item.uids.some(uid => active.has(`${uid}:${item.realm}`))).map(item => item.realm === "raccoon" ? `sn:${item.id.replace(/^sn-/i, "")}` : `${item.realm}:${item.id}`)
 }
 
 export function listenPort(): number {

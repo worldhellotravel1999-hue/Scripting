@@ -220,7 +220,7 @@ async function handleApi(request: HttpInput, reply: HttpReply): Promise<void> {
         catch (error) { if (!modelCatalog().length) throw error }
       }
       const ids = modelIds(accountRotationEnabled() ? undefined : fixedAccountUid())
-      return reply.json(200, { object: "list", data: ids.map(id => ({ id, object: "model", owned_by: id.startsWith("codebuddy:") ? "Codebuddy" : id.startsWith("cn:") ? "Workbuddy" : "Workbuddy AI" })) })
+      return reply.json(200, { object: "list", data: ids.map(id => ({ id, object: "model", owned_by: id.startsWith("sn:") ? "Codebuddy" : id.startsWith("cn:") ? "Workbuddy" : "Workbuddy AI" })) })
     } catch (error) { return reply.json(502, errorBody(502, error instanceof Error ? error.message : String(error))) }
   }
   if (path !== "/v1/chat/completions" && path !== "/v1/responses" && !path.startsWith("/v1/responses/")) {

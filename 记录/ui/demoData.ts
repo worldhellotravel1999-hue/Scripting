@@ -39,7 +39,7 @@ export function demoReport(now: number): DemoReport {
   const entries: RequestRecord[] = []
   function addModel(id: string, name: string, owner: Account, counts: number[], cost: number) {
     const realm = owner.site === "raccoon" ? "raccoon" : owner.site === "cn" ? "cn" : "global"
-    const model = `${realm === "raccoon" ? "codebuddy" : realm}:${id}`
+    const model = realm === "raccoon" ? `sn:${id.replace(/^sn-/i, "")}` : `${realm}:${id}`
     catalog.push({ id, name, realm, uids: [owner.uid] })
     counts.forEach((count, offset) => {
       for (let i = 0; i < count; i++) entries.push({

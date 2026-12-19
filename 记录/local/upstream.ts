@@ -229,21 +229,24 @@ export async function freshCredential(uid: string, renewWithinMs = 5 * 60_000, f
       const latestVersion = accountCredentialVersion(uid)
       const latest = latestVersion === null ? null : credential(uid)
       if (!latest) throw new Error("账号已移除或凭据已更新，请重新发起授权")
+      const usable = (item: Credential) => item.expiresAt > Date.now() && (!forceRefresh || item.accessToken !== current.accessToken)
       // A replacement can be used only from storage; never retry an old snapshot after reauthorization.
       if (latestVersion !== currentVersion) {
-        if (latest.expiresAt > Date.now()) return latest
+        if (usable(latest)) return latest
         throw error
       }
-      if (latest.expiresAt > Date.now() + renewWithinMs) return latest
+      if (!forceRefresh && latest.expiresAt > Date.now() + renewWithinMs) return latest
+      if (forceRefresh && latest.accessToken !== current.accessToken && latest.expiresAt > Date.now()) return latest
       if (!latest.refreshToken || latest.refreshToken === current.refreshToken) {
-        // An early renewal must not break an unchanged, still-usable sign-in.
-        if (latest.expiresAt > Date.now()) return latest
+        // An early renewal must not break an unchanged, still-usable sign-in,
+        // but a forceRefresh after HTTP 401 must never hand back the exact rejected token.
+        if (usable(latest)) return latest
         throw error
       }
       try { next = await request(latest) }
       catch {
         const stored = accountCredentialVersion(uid) === null ? null : credential(uid)
-        if (stored && stored.expiresAt > Date.now()) return stored
+        if (stored && usable(stored)) return stored
         throw error
       }
     }

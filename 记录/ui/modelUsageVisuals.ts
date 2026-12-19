@@ -265,7 +265,7 @@ export function summarizeModels(entries: RequestRecord[], catalog: ModelEntry[],
     const balances = model ? [...model.accounts.values()].map(account => account.credits) : []
     const unlimited = balances.includes(-1)
     return {
-      key: id, id: id.replace(/^raccoon:/, "codebuddy:"), name: reportName(model?.display.name, id), requests: aggregate.requests,
+      key: id, id: id.replace(/^raccoon:(?:sn-)?/i, "sn:"), name: reportName(model?.display.name, id), requests: aggregate.requests,
       ...aggregateMetrics(aggregate),
       balance: balances.length && !unlimited ? total(balances, value => value) : null,
       unlimited,

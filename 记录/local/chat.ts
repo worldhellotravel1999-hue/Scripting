@@ -331,10 +331,19 @@ const siteRealm = (site: string) => site === "raccoon" ? "raccoon" : site === "c
 const realmLabel = (realm: string) => realm === "raccoon" ? "CodeBuddy" : realm === "cn" ? "WorkBuddy 国内站" : realm === "global" ? "WorkBuddy 国际站" : "WorkBuddy"
 
 function modelRoute(model: string, catalog = modelCatalog()) {
-  const prefix = model.match(/^(cn|global|codebuddy|raccoon):/)?.[1] ?? ""
-  const explicit = prefix === "codebuddy" ? "raccoon" : prefix
-  const bareModel = model.replace(/^(cn|global|codebuddy|raccoon):/, "")
-  const listed = catalog.filter(item => item.id === bareModel)
+  const prefix = model.match(/^(cn|global|sn):/)?.[1] ?? ""
+  const explicit = prefix === "sn" ? "raccoon" : prefix
+  const stripped = prefix ? model.slice(prefix.length + 1) : model
+  let bareModel = stripped
+  let listed = catalog.filter(item => item.id === bareModel)
+  if (explicit === "raccoon" && !listed.some(item => item.realm === "raccoon")) {
+    const snPrefixed = `sn-${stripped}`
+    const snListed = catalog.filter(item => item.realm === "raccoon" && item.id === snPrefixed)
+    if (snListed.length) {
+      bareModel = snPrefixed
+      listed = snListed
+    }
+  }
   let inferred = listed.length && listed.every(item => item.realm === "raccoon") ? "raccoon" : ""
   if (!explicit && !accountRotationEnabled()) {
     const fixedAcc = accounts().find(item => item.uid === fixedAccountUid() && item.enabled !== false)
@@ -454,7 +463,7 @@ function candidates(model: string, catalog: ModelEntry[], route: { bareModel: st
 function validateChat(request: ChatRequest): string {
   if (!request || typeof request.model !== "string" || !request.model.trim() || !Array.isArray(request.messages) || !request.messages.length)
     throw new Error("需要 model 和非空 messages 数组")
-  return request.model.replace(/^(cn|global|codebuddy|raccoon):/, "")
+  return request.model.replace(/^(cn|global|sn):/, "")
 }
 
 type StartAttempt = (account: Credential) => void
@@ -470,7 +479,14 @@ function upstreamAttempt(parent?: AbortSignal) {
 
 async function requestChat(uid: string, request: ChatRequest, bareModel: string, session: ChatSession, agentType: "main" | "auxiliary",
   startAttempt: StartAttempt, signal?: AbortSignal, accepted?: () => void): Promise<RaccoonWireResponse> {
-  let account: Credential = await chatIO("credential", signal, () => freshCredential(uid))
+  let account: Credential
+  try {
+    account = await chatIO("credential", signal, () => freshCredential(uid))
+  } catch (error) {
+    if (signal?.aborted || error instanceof ClientClosedError || error instanceof ChatTransportError) throw error
+    const msg = error instanceof Error ? error.message : String(error)
+    throw new ChatUpstreamError(msg, msg, 401, true)
+  }
   if (account.site === "raccoon") {
     const v2Url = `${accountBase(account)}/v2/chat/completions`
     const v1Url = `${accountBase(account)}/v1/chat/completions`
@@ -567,9 +583,9 @@ async function requestChat(uid: string, request: ChatRequest, bareModel: string,
     body.prompt_cache_key = await generatedCacheKey(uid, session.cacheSource)
   const outgoing = prepareReasoning(body)
   const requestBody = JSON.stringify(outgoing)
-  const url = `${accountBase(account)}/v2/chat/completions`
   const send = async () => chatIO("connect", signal, () => {
     startAttempt(account)
+    const url = `${accountBase(account)}/v2/chat/completions`
     return fetch(url, { method: "POST", timeout: 600, signal, handleRedirect: async () => null,
       headers: chatHeaders(account, conversationId, agentType), body: requestBody })
   })
@@ -680,7 +696,7 @@ const MAX_BRIEF_COOLDOWN_WAIT_MS = 15_000
 function retryAfterError(uid: string, bareModel: string, error: unknown): boolean {
   if (!(error instanceof ChatUpstreamError) || error instanceof ChatTransportError) return false
   const status = error.status ?? 200
-  if (status === 401 && error.initialRejection && accounts().some(item => item.uid === uid && item.site === "raccoon")) {
+  if (status === 401 && error.initialRejection) {
     coolUntil.set(uid, Date.now() + 60_000)
     return true
   }
@@ -734,6 +750,7 @@ async function runChat(request: ChatRequest, options: ChatOptions): Promise<Reco
   }
   const uids = resolved.uids
   if (!uids.length) throw resolved.emptyError ?? new Error("没有可用账号，请检查账号启用状态、额度和模型权限")
+  const upstreamModel = route.bareModel || bareModel
   const choiceCount = requestedChoices(request)
   let lastError: Error | null = null
   for (let index = 0; index < uids.length; index++) {
@@ -747,15 +764,15 @@ async function runChat(request: ChatRequest, options: ChatOptions): Promise<Reco
     let sameRetry = 0
     while (true) {
       const transport = upstreamAttempt(options.signal)
-      const attempt = trackAttempt(bareModel, requestId, requestAt)
+      const attempt = trackAttempt(upstreamModel, requestId, requestAt)
       let result: Record<string, unknown> | undefined
       let retrySameAccount = false
       let retryDelayMs = 0
       try {
-        const response = await requestChat(uid, request, bareModel, session, options.agentType ?? "main", attempt.start, transport.signal, () => {
+        const response = await requestChat(uid, request, upstreamModel, session, options.agentType ?? "main", attempt.start, transport.signal, () => {
           if (routeKey && !options.onlyUid && accountRotationEnabled()) bindAccount(routeKey, uid)
         })
-        result = await forwardEvents(response, bareModel, options.stream, transport.signal, choiceCount, attempt.observe)
+        result = await forwardEvents(response, upstreamModel, options.stream, transport.signal, choiceCount, attempt.observe)
         return result
       } catch (error) {
         attempt.reject(error)
@@ -768,7 +785,7 @@ async function runChat(request: ChatRequest, options: ChatOptions): Promise<Reco
           retryDelayMs = baseDelay + Math.floor(Math.random() * 400)
           sameRetry++
         } else {
-          const retryable = retryAfterError(uid, bareModel, error)
+          const retryable = retryAfterError(uid, upstreamModel, error)
           if (retryable && routeKey) unbindAccount(routeKey, uid)
           lastError = error instanceof ChatUpstreamError || error instanceof ClientClosedError ? error : new ChatUpstreamError(error instanceof Error ? error.message : String(error))
           if (!retryable || options.signal?.aborted || !canSwitchAccount) {
@@ -882,7 +899,7 @@ async function forwardEvents(
       bytesRead += bytes.length
       if (bytesRead > 12 * 1024 * 1024) throw new ChatUpstreamError("上游响应超过 12 MB")
       // This runtime's StringDecoder uses Buffer.copy for split UTF-8 sequences.
-      const buffer = Buffer.from(bytes) as Uint8Array<ArrayBuffer>
+      const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) as Uint8Array<ArrayBuffer>
       const decoded = decoder.write(buffer)
       if (!streamingEvents && !onEvent) rawBody += decoded
       await consume(decoded)

@@ -5,6 +5,7 @@ export type ChatSession = { routeKey: string; cacheSource: string }
 
 const bindings = new Map<string, { uid: string; touchedAt: number }>()
 const conversationIds = new Map<string, { id: string; touchedAt: number }>()
+const cacheKeys = new Map<string, { key: string; touchedAt: number }>()
 const SESSION_TTL = 30 * 60_000
 const MAX_BINDINGS = 512
 const utf8Encoder = new TextEncoder()
@@ -40,6 +41,11 @@ export async function chatSession(request: ChatInput): Promise<ChatSession> {
   const declaredId = textField(meta.conversation_id) || textField(meta.conversationId) ||
     textField(request.conversation_id) || textField(request.conversationId)
   const explicit = declaredId || textField(request.prompt_cache_key)
+  const namespace = textField(meta.user_id) || textField(request.user_id)
+  if (explicit) {
+    const named = `e:${hex((await digest(`${namespace}\0${explicit}`)).subarray(0, 16))}`
+    return { routeKey: named, cacheSource: named }
+  }
   let system = "", firstUser = ""
   for (const raw of request.messages) {
     const message = objectField(raw)
@@ -48,12 +54,10 @@ export async function chatSession(request: ChatInput): Promise<ChatSession> {
     if (!firstUser && role === "user") firstUser = contentSignature(message.content)
     if (system && firstUser) break
   }
-  const namespace = textField(meta.user_id) || textField(request.user_id)
   const derived = firstUser ? `d:${hex((await digest(`${system}\0${firstUser}`)).subarray(0, 16))}` : ""
-  const named = explicit ? `e:${hex((await digest(`${namespace}\0${explicit}`)).subarray(0, 16))}` : ""
   return {
-    routeKey: named || (namespace ? "" : derived),
-    cacheSource: named || derived,
+    routeKey: namespace ? "" : derived,
+    cacheSource: derived,
   }
 }
 
@@ -80,10 +84,24 @@ export function unbindAccount(key: string, uid: string): void {
 }
 
 export async function generatedCacheKey(uid: string, source: string): Promise<string> {
-  const bytes = (await digest(`${uid}\0${source}\0cache`)).slice(0, 16)
+  const cacheId = `${uid}\0${source}`
+  const now = Date.now()
+  const existing = cacheKeys.get(cacheId)
+  if (existing && now - existing.touchedAt < SESSION_TTL) {
+    existing.touchedAt = now
+    cacheKeys.delete(cacheId); cacheKeys.set(cacheId, existing)
+    return existing.key
+  }
+  const bytes = (await digest(`${cacheId}\0cache`)).slice(0, 16)
   bytes[6] = bytes[6] & 15 | 64
   bytes[8] = bytes[8] & 63 | 128
-  return uuid(bytes)
+  const key = uuid(bytes)
+  if (cacheKeys.size >= MAX_BINDINGS) {
+    for (const [oldKey, entry] of cacheKeys) if (now - entry.touchedAt >= SESSION_TTL) cacheKeys.delete(oldKey)
+    if (cacheKeys.size >= MAX_BINDINGS) cacheKeys.delete(cacheKeys.keys().next().value!)
+  }
+  cacheKeys.set(cacheId, { key, touchedAt: now })
+  return key
 }
 
 export function generatedConversationId(uid: string, source: string): string {

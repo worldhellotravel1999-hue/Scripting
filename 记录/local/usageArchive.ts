@@ -6,7 +6,7 @@ const chinaOffset = 8 * 3_600_000
 export const chinaDayStart = (at: number) => Math.floor((at + chinaOffset) / dayMillis) * dayMillis - chinaOffset
 export const chinaDate = (at: number) => new Date(at + chinaOffset).toISOString().slice(0, 10)
 // One report, but Raccoon points are a different unit; keep its source in archives.
-export const reportModelId = (model: string) => model.trim().replace(/^codebuddy:/, "raccoon:").replace(/^(cn|global):/, "").trim()
+export const reportModelId = (model: string) => model.trim().replace(/^sn:/, "raccoon:").replace(/^(cn|global):/, "").trim()
 
 /** Sums the same fields `summarizeRequests` used to recompute from raw attempts. */
 export type UsageAggregate = {

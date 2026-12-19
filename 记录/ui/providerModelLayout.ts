@@ -49,7 +49,7 @@ export function providerModelEntries(provider: ModelProvider, catalog: ModelEntr
       !Array.isArray(entry.uids)) continue
     const uids = [...new Set(entry.uids.filter(id => typeof id === "string" && owners.has(`${entry.realm}:${id}`)))]
     if (!uids.length) continue
-    const key = `${entry.realm === "raccoon" ? "codebuddy" : entry.realm}:${entry.id}`
+    const key = entry.realm === "raccoon" ? `sn:${entry.id.replace(/^sn-/i, "")}` : `${entry.realm}:${entry.id}`
     const previous = result.get(entry.id)
     if (previous) {
       const route = previous.routes.find(route => route.key === key)

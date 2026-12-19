@@ -37,7 +37,7 @@ function useHomeData(revision: number) {
       }, 80)
     }
     const unsubscribe = subscribeStore(update)
-    const clock = setInterval(update, 30_000)
+    const clock = setInterval(update, 120_000)
     return () => {
       unsubscribe()
       if (timer !== null) clearTimeout(timer)
