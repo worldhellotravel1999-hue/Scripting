@@ -13,7 +13,8 @@ import {
   markGoogleEngineBlocked,
   translateGoogleChunk,
 } from "./google_engine"
-import { readSystemTranslationCache, writeSystemTranslationCache } from "./system-cache"
+import { queueSystemTranslationCache, readSystemTranslationCacheEntry } from "./system-cache"
+import { safeTimeout } from "./guarded"
 
 const SYSTEM_CHUNK_LENGTH = 900
 const MAX_BATCH_PARTS = 4
@@ -59,9 +60,15 @@ export type TranslateTextOptions = {
   autoCorrectSourceLanguage?: boolean
   /**
    * 引擎选择：默认 "race"（谷歌快路径与系统 Translation 并行竞速）；
-   * "system" 只走系统 Translation，完全不请求谷歌（系统翻译扩展用）。
+   * "system" 默认只走系统 Translation，完全不请求谷歌。
    */
   engineMode?: "race" | "system"
+  /**
+   * 仅对 engineMode="system" 生效：允许谷歌快路径与系统引擎竞速/兜底。
+   * 系统翻译面板用它修正纯系统冷启动 1.5–3s 的首翻延迟；缓存仍写
+   * system_only 命名空间与跨进程缓存。installedOnly 预热永远不受它影响。
+   */
+  allowGoogle?: boolean
   /** 系统扩展：优先走已安装语言的无 UI 翻译，失败回退宿主 Translation。 */
   preferInstalled?: boolean
   /** 预热：只允许已安装语言路径，失败直接结束，不在界面外触发下载提示。 */
@@ -398,6 +405,11 @@ async function translateWithRetry(
   request: TranslationRequest,
   translationHost?: Translation,
 ) {
+  // 第二道防线：installedOnly 请求绝不允许落到宿主单条 translate（无 UI 环境下
+  // 它可能长时间挂起并独占宿主并发槽）。
+  if (request.installedOnly) {
+    throw new InstalledTranslationUnavailableError("已安装语言翻译不可用，未回退宿主。")
+  }
   let lastError: unknown
   for (let attempt = 0; attempt < 2; attempt += 1) {
     throwIfCancelled(request)
@@ -485,6 +497,14 @@ async function translatePartWithFallback(
   } catch (batchError) {
     throwIfCancelled(request)
     if (batchError instanceof SystemTranslationWaitError) throw batchError
+    // installedOnly：批量失败到此为止，不再尝试单条/对半回退。
+    if (request.installedOnly) {
+      throw batchError instanceof InstalledTranslationUnavailableError
+        ? batchError
+        : new InstalledTranslationUnavailableError(
+          batchError instanceof Error ? batchError.message : "已安装语言翻译不可用。",
+        )
+    }
     try {
       const result = await translateWithRetry(
         { ...request, sourceText: part },
@@ -593,6 +613,52 @@ async function runDistributedSystemEngine(
 }
 
 /**
+ * installedOnly 专属执行器（预热专用）：只允许 translateInstalledBatch——
+ * 无宿主 UI、不需要下载提示、可并发。任何失败（语言包未安装、源语言不明确、
+ * 系统不支持）立即抛出 InstalledTranslationUnavailableError，**绝不回退宿主
+ * Translation**：宿主在分享扩展冷启动阶段实测单次调用可挂 20s 以上，而且它
+ * 独占全局宿主并发槽（1），会把紧接着的卡片首翻一起堵住，用户看到的就是
+ * 「第一次翻译要等十几秒，第二次忽然正常」。
+ *
+ * 分片只串行提交（预热文本很短）；进度只回报已完成的连续前缀。
+ */
+async function runInstalledOnlyEngine(
+  request: TranslationRequest,
+  translationHost?: Translation,
+  onProgress?: (value: string) => void,
+): Promise<string> {
+  throwIfCancelled(request)
+  if (request.sourceLanguageCode === "auto") {
+    throw new InstalledTranslationUnavailableError("已安装语言翻译需要明确的原文语言。")
+  }
+  const parts = splitTranslationText(request.sourceText)
+  const values: string[] = []
+  for (const part of parts) {
+    throwIfCancelled(request)
+    let value = ""
+    try {
+      const result = await createSystemTranslationEngine(translationHost)
+        .translateInstalledBatch({ ...request, sourceText: part }, [part])
+      value = normalize(result.translatedText)
+    } catch (error) {
+      throwIfCancelled(request)
+      if (error instanceof SystemTranslationWaitError) throw error
+      throw error instanceof InstalledTranslationUnavailableError
+        ? error
+        : new InstalledTranslationUnavailableError(
+          error instanceof Error ? error.message : "已安装语言翻译不可用。",
+        )
+    }
+    if (!value) throw new InstalledTranslationUnavailableError("系统批量翻译返回了空译文。")
+    values.push(value)
+    try { onProgress?.(values.join("")) } catch {}
+  }
+  const combined = values.join("").trim()
+  if (!combined) throw new InstalledTranslationUnavailableError("系统翻译没有返回可用译文。")
+  return combined
+}
+
+/**
  * 系统引擎整篇翻译（纯执行器）：缓存与在途共享已上移到 translateText 的竞速
  * 编排层，这里只负责分片、整篇 batch 快路径与分组/逐片回退。与谷歌快路径
  * 短文本可与谷歌并行；长文本仅在谷歌失败后启动原生 Translation。
@@ -603,6 +669,11 @@ async function runSystemEngine(
   onProgress?: (value: string) => void,
 ) {
   throwIfCancelled(request)
+  // installedOnly 是硬闸：只走无 UI 的已安装语言批量，绝不落到宿主回退链
+  // （宿主 translate/translateBatch 会弹语言下载提示或长时间挂起）。
+  if (request.installedOnly) {
+    return await runInstalledOnlyEngine(request, translationHost, onProgress)
+  }
   const parts = splitTranslationText(request.sourceText)
   if (request.preferInstalled && request.sourceLanguageCode !== "auto" && parts.length > 1) {
     return await runDistributedSystemEngine(request, parts, translationHost, onProgress)
@@ -718,9 +789,16 @@ export async function translateText(text: string, options: TranslateTextOptions 
   }
 
   // 纯系统模式的缓存独立命名，避免复用谷歌快路径写入的译文。
-  const systemOnly = options.engineMode === "system"
+  // installedOnly（预热）本质就是「绝不碰谷歌、绝不碰宿主」，同样按纯系统模式处理。
+  // 系统翻译面板开启 allowGoogle 时仍沿用 system_only 命名空间，保证跨进程缓存命中。
+  const systemOnly = options.engineMode === "system" || options.installedOnly === true
+  const panelGoogle = options.engineMode === "system"
+    && options.allowGoogle === true
+    && options.installedOnly !== true
   const key = cacheKey(request, systemOnly ? "system_only" : "system_translation")
-  const cached = cache.get(key)
+  // installedOnly 预热必须真的跑一次已安装引擎：命中谷歌预热留下的缓存会让它
+  // 假报 ok、模型却没有被唤醒（谷歌随后被限流时系统侧依旧是冷启动）。
+  const cached = request.installedOnly ? undefined : cache.get(key)
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
     options.onProgress?.(cached.value)
     reportEngine(options, startedAt, cached.engine)
@@ -728,43 +806,79 @@ export async function translateText(text: string, options: TranslateTextOptions 
   }
 
   // 系统扩展的跨进程缓存：同一段原文重复打开时直接命中，不再冷启动模型。
-  if (systemOnly) {
-    const persisted = readSystemTranslationCache(
+  if (systemOnly && !request.installedOnly) {
+    const persisted = readSystemTranslationCacheEntry(
       request.sourceText,
       request.sourceLanguageCode,
       request.targetLanguageCode,
     )
     if (persisted) {
-      storeCache(key, persisted, "system")
-      options.onProgress?.(persisted)
-      reportEngine(options, startedAt, "system")
-      return persisted
+      const engine: EngineKind = persisted.engine === "google" ? "google" : "system"
+      storeCache(key, persisted.value, engine)
+      options.onProgress?.(persisted.value)
+      reportEngine(options, startedAt, engine)
+      return persisted.value
     }
   }
 
   // 默认双引擎并行竞速（快时≈谷歌耗时，慢时系统从 0ms 起跑不再叠加等待），
   // 谷歌冷却期（网络不通/被墙）内竞速自动退化为纯系统引擎；
   // systemOnly 则直接走系统 Translation，任何阶段都不请求谷歌。
-  const pending = inFlight.get(key)
+  //
+  // installedOnly 不参与在途共享：面板会先登记谷歌预热任务，预热若共享它
+  // 就会拿到谷歌译文、假报 ok 而模型根本没热起来（谷歌被限流时系统侧仍冷启动）。
+  const pending = request.installedOnly ? undefined : inFlight.get(key)
   if (pending) {
     // 在途任务只可能由不可取消调用方登记（预热/其他卡片），可安全等待；
     // 共享任务失败（双引擎均败或预热谷歌单引擎失败）时继续本地执行——
     // 谷歌失败已标记冷却，默认路径此时等价于系统单跑。
-    try {
-      const result = await pending
-      throwIfCancelled(request)
+    const adopt = (result: RaceResult) => {
+      if (systemOnly) {
+        storeCache(key, result.value, result.engine)
+        // 在途任务可能来自预热（完成时未必走下面 task 的落盘分支），补一次排队写入。
+        queueSystemTranslationCache(
+          request.sourceText,
+          request.sourceLanguageCode,
+          request.targetLanguageCode,
+          result.value,
+          result.engine,
+        )
+      }
       options.onProgress?.(result.value)
       reportEngine(options, startedAt, result.engine)
       return result.value
-    } catch {
+    }
+    try {
+      if (panelGoogle) {
+        // 系统面板：在途的很可能只是一条谷歌预热。不等它跑完，直接让原生引擎
+        // 同时起跑——谷歌健康时预热已先跑一小段（收益保留），谷歌被限流/弱网时
+        // 系统引擎也不会被拖到谷歌 5s 超时之后。先成功者胜。
+        const systemTask = runSystemEngine(request, options.translationHost, (value) => {
+          try { options.onProgress?.(value) } catch {}
+        }).then((value): RaceResult => ({ value, engine: "system" }))
+        const winner = await firstSuccess([
+          { engine: "google", task: pending.then((result) => result.value) },
+          { engine: "system", task: systemTask.then((result) => result.value) },
+        ])
+        throwIfCancelled(request)
+        return adopt(winner)
+      }
+      const result = await pending
       throwIfCancelled(request)
+      return adopt(result)
+    } catch (error) {
+      throwIfCancelled(request)
+      // 共享任务失败时继续本地执行：谷歌已按既有规则进入冷却，剩下就是系统路径。
     }
   }
 
   // 可取消调用方不登记在途（避免自己取消时拒绝别人的共享请求），
   // 但仍可安全等待上面不可取消调用方登记的任务。
-  const shareInFlight = !request.isCancelled
-  const translationTask = systemOnly
+  // installedOnly 同样不登记：否则会覆盖面板刚登记的谷歌预热任务，卡片又落回系统冷启动。
+  const shareInFlight = !request.isCancelled && !request.installedOnly
+  // 系统面板开启 allowGoogle 后可以走双引擎竞速；其余 systemOnly 请求仍然是纯系统引擎。
+  const useSystemEngineOnly = systemOnly && !panelGoogle
+  const translationTask = useSystemEngineOnly
     ? runSystemEngine(request, options.translationHost, (value) => {
       // 与竞速路径的进度语义一致：回调异常不能打断原生翻译。
       try { options.onProgress?.(value) } catch {}
@@ -773,11 +887,13 @@ export async function translateText(text: string, options: TranslateTextOptions 
   const task = translationTask.then((result) => {
     storeCache(key, result.value, result.engine)
     if (systemOnly) {
-      writeSystemTranslationCache(
+      // 落盘不进入 await 链：译文立即上屏，跨进程缓存排队到下一轮宏任务。
+      queueSystemTranslationCache(
         request.sourceText,
         request.sourceLanguageCode,
         request.targetLanguageCode,
         result.value,
+        result.engine,
       )
     }
     return result
@@ -1215,6 +1331,9 @@ export async function translateLines(
  * 界面呈现重叠；结果写入同一缓存与在途表，界面内首次翻译可直接复用，
  * 失败静默（失败本身会按既有规则标记谷歌冷却，界面随后直接回退系统引擎）。
  * 刻意不预热系统引擎，避免在界面宿主之外触发原生语言确认提示。
+ *
+ * systemOnly=true：键走系统面板的 system_only 命名空间，并写入跨进程缓存，
+ * 与 translateText(engineMode="system", allowGoogle=true) 完全对齐。
  */
 export function prewarmGoogleTranslation(
   text: string,
@@ -1222,6 +1341,8 @@ export function prewarmGoogleTranslation(
     sourceLanguageCode?: string
     targetLanguageCode?: string
     autoCorrectSourceLanguage?: boolean
+    /** 系统翻译面板：与卡片首翻同命名空间（system_only）+ 跨进程缓存。 */
+    systemOnly?: boolean
   } = {},
 ) {
   try {
@@ -1243,13 +1364,22 @@ export function prewarmGoogleTranslation(
       sourceLanguageCode: detectedSource ?? selectedSource,
       targetLanguageCode,
     }
-    const key = cacheKey(request)
+    const key = cacheKey(request, options.systemOnly ? "system_only" : "system_translation")
     const cached = cache.get(key)
     if (cached && Date.now() - cached.timestamp < CACHE_TTL) return
     if (inFlight.has(key)) return
     const task = runGoogleFastPath(request, undefined)
       .then((value): RaceResult => {
         storeCache(key, value, "google")
+        if (options.systemOnly) {
+          queueSystemTranslationCache(
+            request.sourceText,
+            request.sourceLanguageCode,
+            request.targetLanguageCode,
+            value,
+            "google",
+          )
+        }
         return { value, engine: "google" }
       })
     inFlight.set(key, task)
@@ -1260,11 +1390,28 @@ export function prewarmGoogleTranslation(
   } catch {}
 }
 
+/** 预热结果：供系统翻译界面打一行诊断（真机首翻耗时定位用）。 */
+export type SystemPrewarmResult = {
+  ok: boolean
+  durationMs: number
+  /** true=整篇短文本预热；false=长文本只唤醒模型。 */
+  shortText: boolean
+  reason?: string
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
 /**
  * 系统翻译界面专用：与扩展冷启动/面板呈现重叠，预热首条纯系统译文。
- * 只走 translateInstalledBatch（已安装语言、无宿主 UI），不会在界面外
- * 弹语言下载提示；语言包没装时静默失败，卡片随后走宿主 Translation。
- * 长文本不预热：卡片会分片并逐段显示，整篇预热反而推迟首屏进度。
+ *
+ * 只走 translateInstalledBatch（已安装语言、无宿主 UI），不会在界面外弹语言
+ * 下载提示；语言包没装时立即失败（installedOnly 硬闸，绝不回退宿主），卡片
+ * 随后按自己的节奏走宿主 Translation。
+ *
+ * 返回结果供界面打诊断日志（ok/耗时/原因），调用方永远不需要 catch。
+ * 长文本不预热整篇：卡片会分片并逐段显示，整篇预热反而推迟首屏进度。
  */
 export function prewarmSystemTranslation(
   text: string,
@@ -1272,41 +1419,62 @@ export function prewarmSystemTranslation(
     sourceLanguageCode?: string
     targetLanguageCode?: string
     autoCorrectSourceLanguage?: boolean
+    /** 仅供测试/诊断注入：默认 Translation.shared。 */
+    translationHost?: Translation
   } = {},
-) {
+): Promise<SystemPrewarmResult> {
+  const startedAt = Date.now()
+  const settle = (ok: boolean, reason?: string, shortText = true): SystemPrewarmResult => ({
+    ok,
+    durationMs: Date.now() - startedAt,
+    shortText,
+    reason,
+  })
   try {
     const sourceText = normalize(text)
-    if (!sourceText) return
+    if (!sourceText) return Promise.resolve(settle(false, "空原文"))
     const preferences = loadPreferences()
     const selectedSource = options.sourceLanguageCode ?? preferences.defaultSourceLanguageCode
     const targetLanguageCode = options.targetLanguageCode ?? preferences.defaultTargetLanguageCode
 
+    // 与 translateText 完全同一套语言解析：面板默认源语言是 auto，若这里直接
+    // 拿 "auto" 去请求已安装语言批量，引擎会以「需要明确的原文语言」快速失败，
+    // 预热永远无效、卡片首翻回到宿主慢路径。先按卡片的口径把原文语言敲定，
+    // 源语言解析结果和缓存键才能对齐。
+    const resolvedSource = selectedSource === "auto"
+      ? (options.autoCorrectSourceLanguage === true
+        ? detectedAutoSourceLanguage(sourceText)
+        : stableAutoSource(sourceText, targetLanguageCode))
+      : selectedSource
+    if (!resolvedSource || resolvedSource === "auto") {
+      return Promise.resolve(settle(false, "原文语言未识别"))
+    }
+
     if (sourceText.length <= SYSTEM_CHUNK_LENGTH) {
-      void translateText(sourceText, {
-        sourceLanguageCode: selectedSource,
+      return translateText(sourceText, {
+        sourceLanguageCode: resolvedSource,
         targetLanguageCode,
         autoCorrectSourceLanguage: options.autoCorrectSourceLanguage,
         engineMode: "system",
         installedOnly: true,
-      }).catch(() => {})
-      return
+        translationHost: options.translationHost,
+      }).then(
+        (value) => settle(!!String(value || "").trim()),
+        (error) => settle(false, errorMessage(error)),
+      )
     }
 
-    // 长文本不预热整篇（会推迟分片进度），只用一个短样本把模型/语言包唤醒，
-    // 让卡片的第一片不用再等冷启动。
-    const sourceLanguageCode = selectedSource === "auto"
-      ? detectedAutoSourceLanguage(sourceText)
-      : selectedSource
-    if (!sourceLanguageCode || sourceLanguageCode === "auto") return
-    void createSystemTranslationEngine()
+    // 长文本只用一个短样本把模型/语言包唤醒，让卡片的第一片不用再等冷启动。
+    return createSystemTranslationEngine(options.translationHost)
       .translateInstalledBatch(
-        {
-          sourceText: "Hello",
-          sourceLanguageCode,
-          targetLanguageCode,
-        },
+        { sourceText: "Hello", sourceLanguageCode: resolvedSource, targetLanguageCode },
         ["Hello"],
       )
-      .catch(() => {})
-  } catch {}
+      .then(
+        () => settle(true, undefined, false),
+        (error) => settle(false, errorMessage(error), false),
+      )
+  } catch (error) {
+    return Promise.resolve(settle(false, errorMessage(error)))
+  }
 }

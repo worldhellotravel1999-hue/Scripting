@@ -3,12 +3,15 @@
  *
  * 系统 Translation UI 每次从选中文字启动都是新的 JS 进程，core/translate.ts
  * 里的 30 分钟内存缓存留不住；同一段文字反复翻译时又会从模型冷启动。
- * 这里把纯系统引擎的成功译文按「原文哈希 + 源/目标语言」写入共享 Storage，
- * 新进程命中后直接显示，不再发起原生请求。只服务 engineMode="system"，
- * 不改变主界面 / App Store / GitHub / 截图管线的缓存语义。
+ * 这里把系统翻译面板（engineMode="system"）的成功译文按「原文哈希 + 源/目标语言」
+ * 写入共享 Storage，新进程命中后直接显示，不再发起原生请求。面板经由
+ * allowGoogle 使用谷歌快路径时也写进同一命名空间；主界面 / App Store / GitHub /
+ * 截图管线的缓存语义不变。
  *
  * 全部读写静默容错，缓存失败不影响翻译本身。
  */
+
+import { safeTimeout } from "./guarded"
 
 type SystemCacheEntry = {
   at: number
@@ -17,6 +20,8 @@ type SystemCacheEntry = {
   source: string
   target: string
   value: string
+  /** 产出译文的引擎（系统面板 allowGoogle 后可能是 google；旧条目缺省按 system）。 */
+  engine?: "google" | "system"
 }
 
 const STORAGE_KEY = "lingo_system_translation_cache_v1"
@@ -60,21 +65,34 @@ function prune(store: Record<string, SystemCacheEntry>) {
   }
 }
 
+/** 读取已完成的系统译文（带引擎标记）；原文不一致、过期或为空时返回 null。 */
+export function readSystemTranslationCacheEntry(
+  text: string,
+  source: string,
+  target: string,
+): { value: string; engine?: "google" | "system" } | null {
+  try {
+    // 先落定排队中的写入：同一进程刚翻译完的条目不能被自己错过。
+    flushSystemTranslationCache()
+    const entry = readStore()[cacheKey(text, source, target)]
+    if (!entry || entry.text !== text || entry.source !== source || entry.target !== target) return null
+    if (!Number.isFinite(entry.at) || Date.now() - entry.at > TTL_MS) return null
+    const value = String(entry.value || "").trim()
+    if (!value) return null
+    const engine = entry.engine === "google" ? "google" : entry.engine === "system" ? "system" : undefined
+    return { value, engine }
+  } catch {
+    return null
+  }
+}
+
 /** 读取已完成的系统译文；原文不一致、过期或为空时返回 null。 */
 export function readSystemTranslationCache(
   text: string,
   source: string,
   target: string,
 ): string | null {
-  try {
-    const entry = readStore()[cacheKey(text, source, target)]
-    if (!entry || entry.text !== text || entry.source !== source || entry.target !== target) return null
-    if (!Number.isFinite(entry.at) || Date.now() - entry.at > TTL_MS) return null
-    const value = String(entry.value || "").trim()
-    return value || null
-  } catch {
-    return null
-  }
+  return readSystemTranslationCacheEntry(text, source, target)?.value ?? null
 }
 
 /** 写入成功的系统译文；原文与译文相同（无需翻译）不落盘。 */
@@ -83,6 +101,7 @@ export function writeSystemTranslationCache(
   source: string,
   target: string,
   value: string,
+  engine?: "google" | "system",
 ) {
   const sourceText = String(text || "").trim()
   const translated = String(value || "").trim()
@@ -95,10 +114,60 @@ export function writeSystemTranslationCache(
       source,
       target,
       value: translated,
+      ...(engine ? { engine } : {}),
     }
     if (JSON.stringify(entry).length > ENTRY_LIMIT_BYTES) return
     store[cacheKey(sourceText, source, target)] = entry
     prune(store)
     Storage.set(STORAGE_KEY, store, { shared: true })
   } catch {}
+}
+
+type PendingEntry = { text: string; source: string; target: string; value: string; engine?: "google" | "system" }
+const pending: PendingEntry[] = []
+let flushTimer: ReturnType<typeof setTimeout> | undefined
+
+/**
+ * 把写入排到下一轮宏任务：译文已经拿到、界面已经上屏，落盘（读 + 解析 + 改写
+ * 最多 512KB JSON）不再卡住 await 链。同一进程的读取会先 flush（见读函数），
+ * 所以「刚翻完立刻再翻一次」仍命中；正常交互期间定时器必然先跑，跨进程缓存
+ * 的持久性不变。
+ */
+export function queueSystemTranslationCache(
+  text: string,
+  source: string,
+  target: string,
+  value: string,
+  engine?: "google" | "system",
+) {
+  const sourceText = String(text || "").trim()
+  const translated = String(value || "").trim()
+  if (!sourceText || !translated || translated === sourceText) return
+  pending.push({ text: sourceText, source, target, value: translated, engine })
+  if (flushTimer !== undefined) return
+  const run = () => {
+    flushTimer = undefined
+    flushSystemTranslationCache()
+  }
+  try {
+    // 定时器回调里的同步异常会终止整个脚本，这里必须兜底。
+    flushTimer = safeTimeout(run, 0)
+  } catch {
+    run()
+  }
+}
+
+/** 同步落定所有排队条目（读取前 / 页面收尾）。异常静默，缓存失败不影响翻译。 */
+export function flushSystemTranslationCache(): void {
+  if (flushTimer !== undefined) {
+    try { clearTimeout(flushTimer) } catch {}
+    flushTimer = undefined
+  }
+  if (!pending.length) return
+  const batch = pending.splice(0, pending.length)
+  for (const item of batch) {
+    try {
+      writeSystemTranslationCache(item.text, item.source, item.target, item.value, item.engine)
+    } catch {}
+  }
 }

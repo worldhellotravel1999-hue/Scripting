@@ -98,6 +98,7 @@ export function TranslationPanel(props: {
             translationFirst
             allowsReplacement={props.allowsReplacement}
             engineMode="system"
+            allowGoogle
             translationHost={translationHost}
             onMenuRequest={setMenu}
             onSourceLanguageDetected={(languageCode) => {

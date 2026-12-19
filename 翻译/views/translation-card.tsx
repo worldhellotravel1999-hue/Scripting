@@ -16,6 +16,7 @@ import {
   useState,
 } from "scripting"
 import { translateText } from "../core/translate"
+import { recordDiag } from "../core/diag"
 import { detectedAutoSourceLanguage } from "../core/source-language"
 import type { TTSState } from "../core/tts"
 import { subscribeSpeaking, toggleSpeak, restartSpeak, stopSpeaking, speakingSnapshot } from "../core/tts"
@@ -97,8 +98,13 @@ type TranslationCardProps = {
   revealTranslation?: boolean
   /** 变化时强制重新翻译（刷新按钮用），即使内容相同。 */
   translationToken?: number
-  /** "system" 只走系统 Translation，不参与谷歌竞速（系统翻译扩展用）。 */
+  /**
+   * "system" 默认只走系统 Translation；系统翻译面板会再传 allowGoogle，
+   * 让谷歌快路径与系统引擎竞速（纯系统冷启动 1.5–3.1s 压不下去）。
+   */
   engineMode?: "race" | "system"
+  /** 仅 engineMode="system"：允许谷歌快路径与系统引擎竞速（系统翻译面板首翻提速）。 */
+  allowGoogle?: boolean
   allowsReplacement?: boolean
   /** 系统 Translation UI：面板传入后，readOnly 卡的长按唤起面板自绘小菜单（系统菜单按压时会缩小界面）。 */
   onMenuRequest?: (request: CardMenuRequest) => void
@@ -347,7 +353,8 @@ export function TranslationCard(props: TranslationCardProps) {
   const compact = !!props.compact
   const translationOnly = !!props.translationOnly
   // core/translate picks engines per card: Google+System race by default,
-  // system-only when the system Translate sheet passes engineMode="system".
+  // system-only when the sheet passes engineMode="system" without allowGoogle,
+  // and system+Google race when the system Translate panel opts into allowGoogle.
   const autoTranslate = props.autoTranslate === true
   const translationEnabled = props.translationEnabled !== false
   const normalizedTargets = targetCodes(props.targetLanguages)
@@ -489,15 +496,30 @@ export function TranslationCard(props: TranslationCardProps) {
         }
       }
       try {
+        const requestStartedAt = Date.now()
         const translated = await translateText(source, {
           sourceLanguageCode: sourceLanguage,
           targetLanguageCode: languageCode,
           translationHost,
           engineMode: props.engineMode,
+          allowGoogle: props.allowGoogle,
           priority: props.priority,
           preferSequential: props.preferSequential,
           stabilizeAutoSource: props.stabilizeAutoSource,
           autoCorrectSourceLanguage: props.autoCorrectSourceLanguage,
+          onEngineResolved: (info) => {
+            // 只诊断系统面板：首翻速度问题就在这里定位（预热命中/引擎/耗时）。
+            if (props.engineMode === "system" && languageCode === languages[0]) {
+              recordDiag("card.firstEngine", {
+                engine: info.engine,
+                engineMs: info.durationMs,
+                wallMs: Date.now() - requestStartedAt,
+                length: source.length,
+                source: sourceLanguage,
+                target: languageCode,
+              })
+            }
+          },
           onSourceLanguageDetected: (languageCode) => {
             if (!isCancelled()) {
               setAutoDetectedSourceLanguage(languageCode)
