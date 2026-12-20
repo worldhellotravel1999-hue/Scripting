@@ -29,6 +29,7 @@ const shortDate = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-d
 // not blank every portrait and download it again.
 type AvatarCacheEntry = { url: string; image: UIImage; checkedAt: number }
 const avatarCache = new Map<string, AvatarCacheEntry>()
+const avatarInFlight = new Map<string, Promise<UIImage | null>>()
 
 export function AccountAvatar({ item, diameter = 24, cornerRadius }: { item: Account; diameter?: number; cornerRadius?: number }) {
   const url = item.avatarUrl
@@ -48,10 +49,17 @@ export function AccountAvatar({ item, diameter = 24, cornerRadius }: { item: Acc
     let active = true
     async function loadAvatar(avatarUrl: string) {
       try {
-        const response = await fetch(avatarUrl, { timeout: 8, headers: { "Cache-Control": "no-cache" } })
-        if (!active || !response.ok || Number(response.headers.get("content-length")) > 2_000_000) return
-        const data = await response.data()
-        const image = data.size <= 2_000_000 ? UIImage.fromData(data) : null
+        let task = avatarInFlight.get(avatarUrl)
+        if (!task) {
+          task = (async () => {
+            const response = await fetch(avatarUrl, { timeout: 8 })
+            if (!response.ok || Number(response.headers.get("content-length")) > 2_000_000) return null
+            const data = await response.data()
+            return data.size <= 2_000_000 ? UIImage.fromData(data) : null
+          })().catch(() => null).finally(() => { avatarInFlight.delete(avatarUrl) })
+          avatarInFlight.set(avatarUrl, task)
+        }
+        const image = await task
         if (active && image) {
           avatarCache.set(item.uid, { url: avatarUrl, image, checkedAt })
           setLoaded({ url: avatarUrl, image })

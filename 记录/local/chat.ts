@@ -1,7 +1,7 @@
 import { AbortController, fetch, type AbortSignal, type Response } from "scripting"
 import { StringDecoder } from "node:string_decoder"
 import {
-  accountRotationEnabled, accounts, fixedAccountUid, modelCatalog, modelCatalogNeedsRefresh, modelLocks,
+  accountCredentialVersion, accountRotationEnabled, accounts, fixedAccountUid, modelCatalog, modelCatalogNeedsRefresh, modelLocks,
   patchRequestCredits, recordRequest, setModelLock, updateAccount, type Credential, type ModelEntry,
 } from "./store"
 import { accountBase, chatHeaders, freshCredential, refreshAccountModels, refreshModelCatalog, timeOrderedId } from "./upstream"
@@ -131,7 +131,29 @@ export function aggregateSSE(frames: string, requestedModel: string): Record<str
 }
 
 const coolUntil = new Map<string, number>()
+const coolCredVersion = new Map<string, number>()
 const rateLimitStreak = new Map<string, number>()
+
+function setCooldown(uid: string, until: number) {
+  coolUntil.set(uid, until)
+  coolCredVersion.set(uid, accountCredentialVersion(uid) ?? 0)
+}
+
+function activeCooldownUntil(uid: string, now: number): number {
+  const until = coolUntil.get(uid) ?? 0
+  if (until <= now) {
+    if (until) { coolUntil.delete(uid); coolCredVersion.delete(uid) }
+    return 0
+  }
+  const currentVersion = accountCredentialVersion(uid) ?? 0
+  if (coolCredVersion.get(uid) !== currentVersion) {
+    coolUntil.delete(uid)
+    coolCredVersion.delete(uid)
+    rateLimitStreak.delete(uid)
+    return 0
+  }
+  return until
+}
 const exhaustedUntil = new Map<string, { until: number; at: number }>()
 const lastPicked = new Map<string, string>()
 const MAX_LAST_PICKED = 128
@@ -173,8 +195,17 @@ function isRaccoonGateway5xx(status: number): boolean {
   return status === 502 || status === 503 || status === 504 || status === 520 || status === 524
 }
 
+const sseEncoder = new TextEncoder()
+
 function syntheticSSEFromCompletion(rawJson: string): RaccoonWireResponse {
-  const parsed = JSON.parse(rawJson) as Record<string, unknown>
+  let parsed: Record<string, unknown>
+  try {
+    const value = JSON.parse(rawJson)
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid")
+    parsed = value as Record<string, unknown>
+  } catch {
+    throw new ChatUpstreamError("Codebuddy上游返回非 JSON 响应", rawJson, 502, true)
+  }
   const risk = parseRaccoonRiskCode(parsed)
   if (risk === 200109) {
     throw new ChatUpstreamError("Codebuddy账号触发上游风控冷却（200109），请暂停请求等待解除或切换其他账号", rawJson, 429, true, 30 * 60_000)
@@ -202,7 +233,7 @@ function syntheticSSEFromCompletion(rawJson: string): RaccoonWireResponse {
     }],
     ...(parsed.usage ? { usage: parsed.usage } : {}),
   }
-  const sseBytes = new TextEncoder().encode(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`)
+  const sseBytes = sseEncoder.encode(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`)
   let consumed = false
   return {
     status: 200,
@@ -409,7 +440,7 @@ function candidates(model: string, catalog: ModelEntry[], route: { bareModel: st
     if (exhausted && (exhausted.until <= now || (account.updatedAt ?? 0) > exhausted.at && (account.credits ?? 0) > 0)) exhaustedUntil.delete(fixed)
     if (account.credits === 0 || exhaustedUntil.has(fixed)) return { uids: [], emptyError: new ChatUpstreamError("固定账号额度已用尽", "", 402, true) }
     if (locked.has(fixed)) return { uids: [], emptyError: new ChatUpstreamError("固定账号的该模型正在限流", "", 429, true) }
-    const remaining = (coolUntil.get(fixed) ?? 0) - now
+    const remaining = activeCooldownUntil(fixed, now) - now
     if (remaining > 0) {
       if (remaining <= MAX_BRIEF_COOLDOWN_WAIT_MS) return { uids: [], briefCooldownMs: remaining }
       return { uids: [], emptyError: new ChatUpstreamError(`固定账号暂时受到上游限流，约 ${Math.ceil(remaining / 1000)} 秒后恢复`, "", 429, true, remaining) }
@@ -449,9 +480,9 @@ function candidates(model: string, catalog: ModelEntry[], route: { bareModel: st
   if (!unlocked.length) {
     return { uids: [], emptyError: new ChatUpstreamError(`模型 ${bareModel} 在所有可用账号上均处于上游限流锁定中`, "", 429, true) }
   }
-  const available = unlocked.filter(item => (coolUntil.get(item.uid) ?? 0) < now).map(item => item.uid)
+  const available = unlocked.filter(item => activeCooldownUntil(item.uid, now) < now).map(item => item.uid)
   if (!available.length) {
-    const minWait = Math.min(...unlocked.map(item => (coolUntil.get(item.uid) ?? 0) - now).filter(ms => ms > 0))
+    const minWait = Math.min(...unlocked.map(item => activeCooldownUntil(item.uid, now) - now).filter(ms => ms > 0))
     if (Number.isFinite(minWait) && minWait <= MAX_BRIEF_COOLDOWN_WAIT_MS) return { uids: [], briefCooldownMs: minWait }
     const waitSec = Number.isFinite(minWait) ? Math.max(1, Math.ceil(minWait / 1000)) : 15
     return { uids: [], emptyError: new ChatUpstreamError(`所有可用账号均处于上游限流冷却中，约 ${waitSec} 秒后自动恢复`, "", 429, true, Number.isFinite(minWait) ? minWait : undefined) }
@@ -693,18 +724,18 @@ const MAX_429_RETRIES = 2
 const SAME_ACCOUNT_429_BACKOFF_MS = [1_500, 3_500]
 const MAX_BRIEF_COOLDOWN_WAIT_MS = 15_000
 
-function retryAfterError(uid: string, bareModel: string, error: unknown): boolean {
+function retryAfterError(uid: string, bareModel: string, error: unknown, canSwitchAccount: boolean): boolean {
   if (!(error instanceof ChatUpstreamError) || error instanceof ChatTransportError) return false
   const status = error.status ?? 200
   if (status === 401 && error.initialRejection) {
-    coolUntil.set(uid, Date.now() + 60_000)
-    return true
+    if (canSwitchAccount) setCooldown(uid, Date.now() + 60_000)
+    return canSwitchAccount
   }
   const lock = modelLimit(error.detail)
   const credit = hardCredit(status, error.detail)
   const risk = parseRaccoonRiskCode(error.detail)
   if (risk === 200109 || risk === 200108) {
-    coolUntil.set(uid, Date.now() + (risk === 200108 ? 60 * 60_000 : 30 * 60_000))
+    setCooldown(uid, Date.now() + (risk === 200108 ? 60 * 60_000 : 30 * 60_000))
     return error.initialRejection
   }
   if (lock) setModelLock(uid, bareModel, lock.until, lock.reason, lock.estimated)
@@ -714,9 +745,9 @@ function retryAfterError(uid: string, bareModel: string, error: unknown): boolea
     rateLimitStreak.set(uid, streak)
     const fallback = ADAPTIVE_429_COOLDOWNS_MS[Math.min(streak - 1, ADAPTIVE_429_COOLDOWNS_MS.length - 1)]
     const cooldownMs = error.retryAfterMs ? Math.min(60_000, Math.max(1_000, error.retryAfterMs)) : fallback
-    coolUntil.set(uid, Date.now() + cooldownMs)
-  } else if (status >= 500) {
-    coolUntil.set(uid, Date.now() + 30_000)
+    setCooldown(uid, Date.now() + cooldownMs)
+  } else if (status >= 500 && canSwitchAccount) {
+    setCooldown(uid, Date.now() + 30_000)
   }
   return canSwitchAfterRejection(error, !!lock || credit)
 }
@@ -785,7 +816,7 @@ async function runChat(request: ChatRequest, options: ChatOptions): Promise<Reco
           retryDelayMs = baseDelay + Math.floor(Math.random() * 400)
           sameRetry++
         } else {
-          const retryable = retryAfterError(uid, upstreamModel, error)
+          const retryable = retryAfterError(uid, upstreamModel, error, canSwitchAccount)
           if (retryable && routeKey) unbindAccount(routeKey, uid)
           lastError = error instanceof ChatUpstreamError || error instanceof ClientClosedError ? error : new ChatUpstreamError(error instanceof Error ? error.message : String(error))
           if (!retryable || options.signal?.aborted || !canSwitchAccount) {

@@ -57,7 +57,7 @@ async function envelope(url: string, options: { method?: string; headers?: Recor
       }
       const raw = await response.text()
       let payload: any
-      try { payload = JSON.parse(raw) } catch { throw new UpstreamError(`上游返回了无法解析的内容（HTTP ${response.status}）`, response.status) }
+      try { payload = JSON.parse(raw) } catch { throw new UpstreamError(response.status === 401 ? "登录态已过期或失效（HTTP 401）" : `上游返回了无法解析的内容（HTTP ${response.status}）`, response.status) }
       if (!response.ok || payload?.code !== 0) {
         throw new UpstreamError(String(payload?.msg ?? payload?.message ?? `上游 HTTP ${response.status}`).slice(0, 180), response.status, Number(payload?.code))
       }
@@ -183,7 +183,7 @@ function tokenExpiry(data: any, accessToken: string, fallback = 0): number {
   if (Number.isFinite(seconds) && seconds > 0) return Date.now() + seconds * 1000
   const jwt = Number(jwtPayload(accessToken).exp) * 1000
   if (Number.isFinite(jwt) && jwt > Date.now()) return jwt
-  if (Number.isFinite(fallback) && fallback > Date.now()) return fallback
+  if (Number.isFinite(fallback) && fallback > Date.now() + 30 * 60_000) return fallback
   return Date.now() + 60 * 60_000
 }
 
@@ -227,7 +227,7 @@ export async function freshCredential(uid: string, renewWithinMs = 5 * 60_000, f
       // WorkBuddy spends a refresh token once; another script instance may have won this renewal.
       await new Promise<void>(resolve => setTimeout(resolve, 300))
       const latestVersion = accountCredentialVersion(uid)
-      const latest = latestVersion === null ? null : credential(uid)
+      const latest = latestVersion === null ? null : credential(uid, true)
       if (!latest) throw new Error("账号已移除或凭据已更新，请重新发起授权")
       const usable = (item: Credential) => item.expiresAt > Date.now() && (!forceRefresh || item.accessToken !== current.accessToken)
       // A replacement can be used only from storage; never retry an old snapshot after reauthorization.
@@ -245,14 +245,14 @@ export async function freshCredential(uid: string, renewWithinMs = 5 * 60_000, f
       }
       try { next = await request(latest) }
       catch {
-        const stored = accountCredentialVersion(uid) === null ? null : credential(uid)
+        const stored = accountCredentialVersion(uid) === null ? null : credential(uid, true)
         if (stored && usable(stored)) return stored
         throw error
       }
     }
     try { saveCredentialIfCurrent({ ...next, avatarUrl: undefined }, currentVersion) }
     catch (error) {
-      const latest = accountCredentialVersion(uid) === null ? null : credential(uid)
+      const latest = accountCredentialVersion(uid) === null ? null : credential(uid, true)
       if (latest && latest.expiresAt > Date.now()) return latest
       throw error
     }
@@ -383,9 +383,20 @@ function billingHeaders(account: Credential): Record<string, string> {
   }
 }
 
-function accountJSON(account: Credential, path: string, body?: unknown): Promise<any> {
-  const base = body === undefined ? chatBase(account) : billingBase(account)
-  return envelope(`${base}${path}`, { method: body === undefined ? "GET" : "POST", body, headers: billingHeaders(account) })
+async function accountJSON(account: Credential, path: string, body?: unknown): Promise<any> {
+  const run = (cred: Credential) => {
+    const base = body === undefined ? chatBase(cred) : billingBase(cred)
+    return envelope(`${base}${path}`, { method: body === undefined ? "GET" : "POST", body, headers: billingHeaders(cred) })
+  }
+  try {
+    return await run(account)
+  } catch (error) {
+    if (error instanceof UpstreamError && error.status === 401 && account.site !== "raccoon" && account.refreshToken) {
+      const refreshed = await freshCredential(account.uid, 5 * 60_000, true)
+      return await run(refreshed)
+    }
+    throw error
+  }
 }
 
 function billingNumber(value: unknown): number | undefined {

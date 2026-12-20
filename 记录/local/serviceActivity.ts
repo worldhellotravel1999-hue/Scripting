@@ -7,6 +7,10 @@ const RENDERER_VERSION = "wb2api.local.service-activity-renderer"
 const CURRENT_RENDERER_VERSION = 12
 let activity: LiveActivity<ServiceActivityState> | null = null
 let dismissed = false
+let lastActivityReason = ""
+
+export function resetServiceActivityDismissed(): void { dismissed = false }
+export function serviceActivityReason(): string { return lastActivityReason }
 
 // 活动已结束/被系统移除：不再计入现存列表，可安全清理引用。
 const isGone = async (id: string, status: string | null) =>
@@ -28,11 +32,15 @@ async function savedActivity(): Promise<LiveActivity<ServiceActivityState> | nul
 export function serviceActivityDismissed(): boolean { return dismissed }
 
 export async function showServiceActivity(state: ServiceActivityState): Promise<boolean> {
+  lastActivityReason = ""
   if (Storage.get<number>(RENDERER_VERSION) !== CURRENT_RENDERER_VERSION &&
     (Storage.get<string>(ACTIVITY_ID) || serviceActivityRef())) {
-    if (!await endServiceActivity({ ...state, keptAlive: false })) throw new Error("旧版实时活动未能结束")
+    try { await endServiceActivity({ ...state, keptAlive: false }) } catch { /* Clear stale reference below. */ }
   }
-  if (!await LiveActivity.areActivitiesEnabled()) return false
+  if (!await LiveActivity.areActivitiesEnabled()) {
+    lastActivityReason = "请在系统设置中开启 Scripting 实时活动"
+    return false
+  }
   const existing = await savedActivity()
   if (existing) {
     const status = await existing.getActivityState()
@@ -42,17 +50,30 @@ export async function showServiceActivity(state: ServiceActivityState): Promise<
       Storage.remove(ACTIVITY_ID)
       if (existing.activityId) clearServiceActivityRef(existing.activityId)
     } else if (status === "ended") {
-      if (!await endServiceActivity({ ...state, keptAlive: false })) throw new Error("旧实时活动仍显示，暂时无法重新创建")
+      await endServiceActivity({ ...state, keptAlive: false }).catch(() => {})
     } else {
-      if (!await existing.update(state)) return false
-      const id = existing.activityId ?? Storage.get<string>(ACTIVITY_ID)
-      if (id) saveServiceActivityRef(id, state)
-      return true
+      if (await existing.update(state)) {
+        const id = existing.activityId ?? Storage.get<string>(ACTIVITY_ID)
+        if (id) saveServiceActivityRef(id, state)
+        return true
+      }
+      // Stale handle failed to update: tear down and recreate automatically.
+      await endServiceActivity({ ...state, keptAlive: false }).catch(() => {})
+    }
+  } else {
+    // Orphan ID left over from a killed/reinstalled script must not permanently block Live Activity startup.
+    const orphanId = Storage.get<string>(ACTIVITY_ID) ?? serviceActivityRef()?.activityId
+    if (orphanId) {
+      Storage.remove(ACTIVITY_ID)
+      clearServiceActivityRef(orphanId)
     }
   }
-  if (dismissed || !state.keptAlive || Storage.get<string>(ACTIVITY_ID)) return false
+  if (dismissed || !state.keptAlive) return false
   const next = ServiceLiveActivity()
-  if (!await next.start(state)) return false
+  if (!await next.start(state)) {
+    lastActivityReason = "实时活动未开启，请在前台重试或检查系统权限"
+    return false
+  }
   activity = next
   const id = next.activityId
   if (!id || !Storage.set(ACTIVITY_ID, id)) {

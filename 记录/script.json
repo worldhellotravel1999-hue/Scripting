@@ -1,46 +1,46 @@
 {
-  "color" : "rgba(102, 196, 235,1)",
-  "description" : "Usage & balances · Daily check-ins  \n> OpenAI-compatible API · Chat Completions > ⌁ Local\/LAN access · iCloud credential sync",
-  "author" : null,
-  "version" : "1.1.8",
-  "localizedDescriptions" : {
-    "zh" : "",
-    "fr" : "",
-    "pt" : "",
-    "de" : "",
-    "it" : "",
-    "ru" : "",
-    "ja" : "",
-    "en" : "",
-    "es" : ""
+  "remoteResource" : {
+    "hash" : "11EB4389-3A21-42D5-A569-7AF5652347D3",
+    "url" : "https:\/\/github.com\/worldhellotravel1999-hue\/Scripting\/tree\/main\/记录",
+    "autoUpdateInterval" : null
   },
-  "remoteDefinitionId" : null,
-  "contributors" : [
-
-  ],
-  "name" : "WorkFree5",
-  "permissions" : null,
   "localizedNames" : {
-    "en" : "",
-    "it" : "",
-    "de" : "",
-    "fr" : "",
     "ru" : "",
+    "fr" : "",
+    "de" : "",
+    "es" : "",
+    "pt" : "",
     "zh" : "",
     "ja" : "",
-    "pt" : "",
-    "es" : ""
+    "it" : "",
+    "en" : ""
   },
+  "permissions" : null,
+  "name" : "WorkFree5",
+  "description" : "Usage & balances · Daily check-ins  \n> OpenAI-compatible API · Chat Completions > ⌁ Local\/LAN access · iCloud credential sync",
+  "icon" : "terminal.fill",
   "intentInputTypes" : [
 
   ],
-  "icon" : "terminal.fill",
-  "iconImage" : "",
-  "remoteResource" : {
-    "url" : "https:\/\/github.com\/worldhellotravel1999-hue\/Scripting\/tree\/main\/记录",
-    "hash" : "588DE492-0857-4305-809E-9467D4E7295C",
-    "autoUpdateInterval" : null
+  "remoteDefinitionId" : null,
+  "entry" : "index.tsx",
+  "contributors" : [
+
+  ],
+  "localizedDescriptions" : {
+    "ja" : "",
+    "ru" : "",
+    "en" : "",
+    "de" : "",
+    "zh" : "",
+    "pt" : "",
+    "es" : "",
+    "fr" : "",
+    "it" : ""
   },
+  "author" : null,
+  "color" : "rgba(102, 196, 235,1)",
   "runInApp" : false,
-  "entry" : "index.tsx"
+  "version" : "1.1.8",
+  "iconImage" : ""
 }

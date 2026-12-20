@@ -412,10 +412,10 @@ function credentialEntry(uid: string, items = accounts()): { key: string; raw: s
   return best
 }
 
-export function credential(uid: string): Credential | null {
+export function credential(uid: string, bypassCache = false): Credential | null {
   const sync = credentialSyncEnabled()
   const version = credentialVersions.get(uid) ?? 0
-  const cached = credentialCache.get(uid)
+  const cached = bypassCache ? undefined : credentialCache.get(uid)
   if (cached && cached.version === version && cached.sync === sync && Date.now() - cached.cachedAt < CREDENTIAL_CACHE_TTL_MS) {
     return cached.value
   }
@@ -715,6 +715,10 @@ export function usageArchive(): UsageArchive {
   return value
 }
 
+const USAGE_FLUSH_DELAY_MS = 400
+let pendingUsageRecords: RequestRecord[] | null = null
+let usageFlushTimer: ReturnType<typeof setTimeout> | null = null
+
 export function records(): RequestRecord[] {
   if (recordsCache && Date.now() - recordsCache.cachedAt < STORAGE_CACHE_TTL_MS) {
     return recordsCache.value
@@ -729,10 +733,6 @@ export function records(): RequestRecord[] {
   recordsCache = { cachedAt: Date.now(), value: filtered }
   return filtered
 }
-
-const USAGE_FLUSH_DELAY_MS = 400
-let pendingUsageRecords: RequestRecord[] | null = null
-let usageFlushTimer: ReturnType<typeof setTimeout> | null = null
 
 function loadMutableRecords(): RequestRecord[] {
   if (pendingUsageRecords) return pendingUsageRecords

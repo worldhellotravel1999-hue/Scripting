@@ -36,7 +36,7 @@ export function App() {
       // reach the refresh endpoint only after expiry. Balance reads join the same renewal.
       const current = accounts()
       const targets = force ? current : current.filter(balanceNeedsRefresh)
-      const renewals = Promise.allSettled(current.map(({ uid }) => freshCredential(uid, 6 * 60 * 60_000)))
+      const renewals = Promise.allSettled(current.map(({ uid }) => freshCredential(uid, 15 * 60_000)))
       if (targets.length) {
         busy = true
         setRefreshing(true)

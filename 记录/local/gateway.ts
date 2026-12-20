@@ -2,7 +2,7 @@ import { ChatUpstreamError, completeChat, streamChat, type ChatRequest } from ".
 import { previousMessages, rememberResponse, responsesFromChat, ResponsesStream, storeResponse, storedResponse, toChatRequest } from "./responses"
 import { accountRotationEnabled, accounts, addressHost, fixedAccountUid, listenPort, modelCatalog, modelCatalogNeedsRefresh, modelIds, serviceEnabled, setAllAccountsEnabled, setServiceEnabled } from "./store"
 import { refreshModelCatalog, timeOrderedId } from "./upstream"
-import { endServiceActivity, serviceActivityDismissed, showServiceActivity } from "./serviceActivity"
+import { endServiceActivity, resetServiceActivityDismissed, serviceActivityDismissed, serviceActivityReason, showServiceActivity } from "./serviceActivity"
 import { clearPendingStop, pendingStopId } from "./serviceControl"
 import { HttpReply, RawHttpServer, type HttpInput } from "./rawHttp"
 import { chatUsageChunk } from "./usage"
@@ -124,7 +124,7 @@ async function updateBackgroundService(): Promise<void> {
     activityActive = await showServiceActivity(serviceActivityState(keptAlive))
     activityIssue = !keptAlive || activityActive ? "" : serviceActivityDismissed()
       ? "实时活动已关闭"
-      : "实时活动未开启"
+      : serviceActivityReason() || "实时活动未开启"
   } catch (error) {
     activityActive = false
     activityIssue = error instanceof Error ? error.message : String(error)
@@ -296,6 +296,7 @@ async function openGateway(): Promise<void> {
   server = next
   runId = timeOrderedId()
   lastError = ""
+  resetServiceActivityDismissed()
   await refreshBackgroundService()
 }
 

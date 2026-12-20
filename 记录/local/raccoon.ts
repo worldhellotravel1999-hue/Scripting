@@ -208,7 +208,7 @@ export async function freshRaccoonCredential(uid: string, renewWithinMs = 120_00
     // Share only the real renewal, never a normal caller's unexpired-token fallback.
     const currentVersion = accountCredentialVersion(uid)
     if (currentVersion === null) throw new Error("Codebuddy账户已移除")
-    const latest = credential(uid)
+    const latest = credential(uid, true)
     if (accountCredentialVersion(uid) !== currentVersion) throw new Error("Codebuddy账户已移除或凭据已更新，请重试")
     if (latest?.site === "raccoon" && latest.expiresAt > Date.now() &&
       (latest.accessToken !== saved.accessToken || !forceRefresh && currentVersion === version && latest.refreshToken === saved.refreshToken)) return latest
