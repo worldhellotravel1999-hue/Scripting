@@ -5,7 +5,7 @@ import {
 import { accounts, globalAccountEnabled, modelCatalog, records, subscribeStore, usageArchive, type Account } from "../local/store"
 import { accountFlowNode, AccountsPanel } from "./Accounts"
 import { switchAccountRow } from "./AccountGraph"
-import { AccountFlowTopology, type AccountFlowNode } from "./AccountFlowTree"
+import { AccountFlowTopology, FLOW_RETRACT_MS, triggerAccountFlowRetract, type AccountFlowNode } from "./AccountFlowTree"
 import { AccountMenuRow, accountPlatforms } from "./AccountMenuRow"
 import { accountMatchesProvider, accountProvider, type AccountProvider } from "./accountGraphLayout"
 import { useDemoSession } from "./useDemoSession"
@@ -184,16 +184,23 @@ export function AccountCharts({ demoReport, liveItems, modelActions, checkin, co
   const [locked, setLocked] = useState(false)
   const accountCount = (provider: AccountProvider) => items.filter(item => accountMatchesProvider(item, provider)).length
   const isDisabled = (provider: AccountProvider) => locked || (!!demoReport && accountCount(provider) === 0)
-  const close = () => { if (!locked) switchAccountRow(() => setPanel(null), accountFlowAnimation) }
+  const closeNow = () => { if (!locked) switchAccountRow(() => setPanel(null), accountFlowAnimation) }
+  const closeWithRetract = () => {
+    if (locked) return
+    triggerAccountFlowRetract()
+    setTimeout(() => {
+      if (!locked) switchAccountRow(() => setPanel(null), accountFlowAnimation)
+    }, FLOW_RETRACT_MS)
+  }
   const toggle = (provider: AccountProvider) => {
     if (isDisabled(provider)) return
-    if (panel?.provider === provider) return close()
+    if (panel?.provider === provider) return closeWithRetract()
     switchAccountRow(() => setPanel({ provider }), accountFlowAnimation)
   }
   const accountControls = { activeProvider: panel?.provider, accountCount, isDisabled, toggleAccount: toggle }
   const flow = panel ? <AccountManager key={`inline-${panel.provider}`} provider={panel.provider} items={items}
     initialUid={panel.uid} demo={!!demoReport} revision={revision} usage={usage} busy={busy}
-    defaultEnabled={defaultEnabled} onChanged={onChanged} onLockChange={setLocked} onClose={close} /> : undefined
+    defaultEnabled={defaultEnabled} onChanged={onChanged} onLockChange={setLocked} onClose={closeNow} /> : undefined
   const flowLabel = panel ? `${accountPlatforms[panel.provider].name} 账户` : undefined
   return <Surface radius={layout.reportRadius}>
     <VStack alignment="leading" spacing={layout.reportGap} padding={{ horizontal: layout.gutter, top: 12, bottom: 14 }}

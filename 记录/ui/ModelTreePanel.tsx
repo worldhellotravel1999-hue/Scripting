@@ -1,4 +1,4 @@
-import { Capsule, Circle, HStack, Image, PathShape, ProgressView, Rectangle, RoundedRectangle, ScrollView, Text, VStack, ZStack, useEffect, useState, type DragGesture, type DynamicShapeStyle, type VirtualNode } from "scripting"
+import { Capsule, Circle, HStack, Image, PathShape, ProgressView, Rectangle, RoundedRectangle, ScrollView, Text, VStack, ZStack, useEffect, useRef, useState, type DragGesture, type DynamicShapeStyle, type VirtualNode } from "scripting"
 import type { Account } from "../local/store"
 import { AccountChartCapsule, accountChartControlsWidth, type AccountChartControls } from "./AccountChartCapsule"
 import { switchAccountRow } from "./AccountGraph"
@@ -117,9 +117,9 @@ function AccountBranchRow({ account, selected, last, index, revealed, busy, onSe
     <VStack spacing={0} padding={{ vertical: 3 }}
       frame={{ minWidth: 0, maxWidth: "infinity", minHeight: accountRowHeight, alignment: "center" }}
       opacity={revealed ? 1 : 0}
-      scaleEffect={revealed ? 1 : 0.92}
-      offset={{ x: revealed ? 0 : 10, y: revealed ? 0 : -3 }}
-      animation={{ animation: Animation.spring({ duration: 0.38, bounce: 0.2 }).delay(cardDelay), value: revealed }}>
+      scaleEffect={{ x: revealed ? 1 : 0.78, y: revealed ? 1 : 0.78, anchor: "trailing" }}
+      offset={{ x: revealed ? 0 : 14, y: revealed ? 0 : -2 }}
+      animation={{ animation: revealed ? Animation.spring({ duration: 0.4, bounce: 0.24 }).delay(cardDelay) : Animation.easeIn(0.1), value: revealed }}>
       <PressButton title={title} disabled={busy} value={selected ? "已选中" : undefined}
         hint={account ? `固定使用 ${title}` : "开启多账号自动轮询"} feedbackScale={0.975} action={onSelect}>
         <HStack spacing={9} padding={{ horizontal: 10, vertical: 6 }}
@@ -167,7 +167,7 @@ function AccountBranchRow({ account, selected, last, index, revealed, busy, onSe
       allowsHitTesting={false} accessibilityHidden>
       <PathShape stroke={trunkStroke} frame={{ width: 16, height: accountRowHeight }}
         trim={{ from: 0, to: revealed ? 1 : 0 }}
-        animation={{ animation: Animation.easeOut(0.22).delay(lineDelay), value: revealed }}
+        animation={{ animation: revealed ? Animation.easeOut(0.22).delay(lineDelay) : Animation.easeOut(0.13).delay(0.05), value: revealed }}
         draw={(path, size) => {
           const x = size.width - 1.2, mid = size.height / 2, r = 6
           if (!last) {
@@ -178,7 +178,7 @@ function AccountBranchRow({ account, selected, last, index, revealed, busy, onSe
         }} />
       <PathShape stroke={branchStroke} frame={{ width: 16, height: accountRowHeight }}
         trim={{ from: 0, to: revealed ? 1 : 0 }}
-        animation={{ animation: Animation.easeOut(0.24).delay(lineDelay + 0.02), value: revealed }}
+        animation={{ animation: revealed ? Animation.easeOut(0.24).delay(lineDelay + 0.02) : Animation.easeOut(0.13).delay(0.03), value: revealed }}
         draw={(path, size) => {
           const x = size.width - 1.2, mid = size.height / 2, r = 6
           path.move({ x, y: Math.max(0, mid - r) })
@@ -188,25 +188,29 @@ function AccountBranchRow({ account, selected, last, index, revealed, busy, onSe
         frame={{ width: selected ? 6 : 4, height: selected ? 6 : 4 }}
         position={{ x: 14.8, y: accountRowHeight / 2 }}
         opacity={revealed ? (selected ? 1 : 0.72) : 0} scaleEffect={revealed ? 1 : 0.15}
-        animation={{ animation: Animation.spring({ duration: 0.34, bounce: 0.36 }).delay(lineDelay + 0.06), value: revealed }} />
+        animation={{ animation: revealed ? Animation.spring({ duration: 0.34, bounce: 0.36 }).delay(lineDelay + 0.06) : Animation.easeIn(0.09).delay(0.02), value: revealed }} />
     </ZStack>
     <Rectangle fill="clear" frame={{ width: Math.max(0, branchInset - 1.2), height: accountRowHeight }}
       allowsHitTesting={false} accessibilityHidden />
   </HStack>
 }
 
-function AccountBranch({ items, provider, actions, height, close }: {
-  items: Account[]; provider: ModelProvider; actions: ModelActions; height: number; close: () => void
+function AccountBranch({ items, provider, actions, height, closing, close }: {
+  items: Account[]; provider: ModelProvider; actions: ModelActions; height: number; closing: boolean; close: () => void
 }) {
   const [revealed, setRevealed] = useState(false)
-  const triggerReveal = () => setRevealed(current => current ? current : true)
   useEffect(() => {
+    if (closing) {
+      setRevealed(false)
+      return
+    }
+    setRevealed(false)
     const timer = setTimeout(() => {
-      try { void withAnimation(Animation.easeOut(0.01), triggerReveal).catch(triggerReveal) }
-      catch { triggerReveal() }
-    }, 24)
+      try { setRevealed(true) }
+      catch {}
+    }, 36)
     return () => clearTimeout(timer)
-  }, [])
+  }, [provider, items.length, closing])
 
   const ordered = [
     ...items.filter(item => accountMatchesProvider(item, provider)),
@@ -218,8 +222,7 @@ function AccountBranch({ items, provider, actions, height, close }: {
   return <ScrollView key="account-branch" axes="vertical" accessibilityLabel="选择账号路由"
     frame={{ minWidth: 0, maxWidth: "infinity", minHeight: height, maxHeight: height }}
     transition={Transition.opacity().combined(Transition.scale(0.95, "topTrailing"))}
-    scrollBounceBehavior="basedOnSize" scrollIndicator={overflow ? "visible" : "hidden"}
-    onAppear={triggerReveal}>
+    scrollBounceBehavior="basedOnSize" scrollIndicator={overflow ? "visible" : "hidden"}>
     <VStack spacing={0} alignment="trailing" frame={{ minWidth: 0, maxWidth: "infinity", alignment: "trailing" }}>
       {rows.map((account, index) => {
         const selected = account ? !actions.rotation && actions.fixedUid === account.uid : actions.rotation
@@ -239,7 +242,10 @@ export function ModelTreePanel({ count, provider, brand, image, items, actions, 
   flow?: VirtualNode; flowLabel?: string
 }) {
   const [open, setOpen] = useState(false)
+  const [branchClosing, setBranchClosing] = useState(false)
+  const branchCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [controlsOpen, setControlsOpen] = useState(false)
+  useEffect(() => () => { if (branchCloseTimer.current !== null) clearTimeout(branchCloseTimer.current) }, [])
   const flowActive = !!flow
 
   useEffect(() => {
@@ -253,10 +259,29 @@ export function ModelTreePanel({ count, provider, brand, image, items, actions, 
   const expanded = open && !!items.length && !flowActive
   const desiredBranchHeight = (items.length + 1) * accountRowHeight
   const height = expanded ? Math.min(Math.max(maxHeight, 220), desiredBranchHeight) : treeHeight
-  const showBranch = (next: boolean) => switchAccountRow(() => {
-    if (next) setControlsOpen(false)
-    setOpen(next)
-  }, Animation.spring({ duration: 0.32, bounce: 0.14 }))
+  const showBranch = (next: boolean) => {
+    if (branchCloseTimer.current !== null) {
+      clearTimeout(branchCloseTimer.current)
+      branchCloseTimer.current = null
+    }
+    if (next) {
+      setBranchClosing(false)
+      switchAccountRow(() => {
+        setControlsOpen(false)
+        setOpen(true)
+      }, Animation.spring({ duration: 0.32, bounce: 0.14 }))
+      return
+    }
+    if (!open) return
+    setBranchClosing(true)
+    branchCloseTimer.current = setTimeout(() => {
+      branchCloseTimer.current = null
+      switchAccountRow(() => {
+        setOpen(false)
+        setBranchClosing(false)
+      }, Animation.spring({ duration: 0.28, bounce: 0.1 }))
+    }, 190)
+  }
   const close = () => showBranch(false)
 
   const { busy, notice, cloudSync, rotation } = actions
@@ -419,7 +444,7 @@ export function ModelTreePanel({ count, provider, brand, image, items, actions, 
           allowsHitTesting={!expanded} accessibilityHidden={expanded}>
           {children}
         </VStack>
-        {expanded && <AccountBranch items={items} provider={provider} actions={actions} height={height} close={close} />}
+        {expanded && <AccountBranch items={items} provider={provider} actions={actions} height={height} closing={branchClosing} close={close} />}
       </ZStack>}
       {!!flow && <VStack key="account-inline-flow" spacing={0} padding={{ top: 0 }}
         frame={{ minWidth: 0, maxWidth: "infinity", alignment: "topLeading" }}

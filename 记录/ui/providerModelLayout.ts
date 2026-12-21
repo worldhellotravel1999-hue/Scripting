@@ -36,7 +36,12 @@ export function eligibleProviderAccounts(items: Account[], current: Account[]): 
   return current.filter(item => requested.get(item.uid) === accountModelRealm(item.site))
 }
 
-/** One visual node per exact real ID inside a provider; all actual routes stay distinct. */
+function visualModelGroupKey(id: string, displayName: string): string {
+  const normalized = displayName.trim().toLowerCase().replace(/[\s_-]+/g, "")
+  return normalized || id.trim().toLowerCase()
+}
+
+/** One visual node per unique display model inside a provider (merges duplicate display variants like hy4); all routes stay distinct. */
 export function providerModelEntries(provider: ModelProvider, catalog: ModelEntry[], items: Account[], uid?: string): ProviderModel[] {
   const realms: ModelRealm[] = provider === "raccoon" ? ["raccoon"] : ["cn", "global"]
   const owners = new Set(items.filter(item => /^[\w-]{1,64}$/.test(item.uid) &&
@@ -49,8 +54,10 @@ export function providerModelEntries(provider: ModelProvider, catalog: ModelEntr
       !Array.isArray(entry.uids)) continue
     const uids = [...new Set(entry.uids.filter(id => typeof id === "string" && owners.has(`${entry.realm}:${id}`)))]
     if (!uids.length) continue
+    const displayName = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : entry.id
+    const groupKey = visualModelGroupKey(entry.id, displayName)
     const key = entry.realm === "raccoon" ? `sn:${entry.id.replace(/^sn-/i, "")}` : `${entry.realm}:${entry.id}`
-    const previous = result.get(entry.id)
+    const previous = result.get(groupKey)
     if (previous) {
       const route = previous.routes.find(route => route.key === key)
       if (route) route.uids = [...new Set([...route.uids, ...uids])]
@@ -58,14 +65,15 @@ export function providerModelEntries(provider: ModelProvider, catalog: ModelEntr
       // The canonical display identity is deterministic even when catalog order changes.
       previous.routes.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
       const primary = previous.routes[0]
-      previous.key = primary.key; previous.realm = primary.realm; previous.uids = primary.uids
+      previous.key = primary.key; previous.realm = primary.realm
+      previous.uids = [...new Set(previous.routes.flatMap(r => r.uids))]
       continue
     }
-    result.set(entry.id, { id: entry.id, realm: entry.realm,
-      name: typeof entry.name === "string" && entry.name.trim() ? entry.name : entry.id,
+    result.set(groupKey, { id: entry.id, realm: entry.realm,
+      name: displayName,
       uids, key, routes: [{ key, realm: entry.realm, uids }] })
   }
-  return [...result.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  return [...result.values()].sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" }) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 }
 
 // Pure identity partition only. Native stacks own every node's placement;
