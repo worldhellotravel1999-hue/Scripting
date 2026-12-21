@@ -341,12 +341,39 @@ export async function openRaccoonWebCheckin(uid: string): Promise<boolean> {
   try { web = new WebViewController() }
   catch { throw new WebLoginFailure("网页签到窗口不可用，请前往 xiaohuanxiong.com 手动领取积分") }
   activeWebLogin = true
+  let claimed = false
+  let polling = false
+  let closed = false
+  let timer: ReturnType<typeof setInterval> | null = null
+  const stopPolling = () => {
+    closed = true
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
+    }
+  }
   try {
     void web.loadURL(RACCOON_WEB_CHECKIN_URL).catch(() => {})
+    timer = setInterval(() => {
+      if (closed || polling) return
+      polling = true
+      void verifyRaccoonDailyClaim(uid, beforeBalance)
+        .then(ok => {
+          if (ok && !closed) {
+            claimed = true
+            stopPolling()
+            try { web.dismiss() } catch {}
+          }
+        })
+        .catch(() => {})
+        .finally(() => { polling = false })
+    }, 2_500)
     await web.present({ navigationTitle: "CodeBuddy 领取每日积分" })
   } finally {
+    stopPolling()
     try { web.dispose() } catch {}
     activeWebLogin = false
   }
+  if (claimed) return true
   return verifyRaccoonDailyClaim(uid, beforeBalance)
 }

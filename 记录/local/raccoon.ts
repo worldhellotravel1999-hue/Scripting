@@ -230,7 +230,9 @@ export async function raccoonBalance(account: Credential): Promise<number> {
 const RACCOON_WEB_HEADERS: Record<string, string> = {
   "X-Client-Platform": "web",
   "X-Raccoon-Language": "zh",
+  Origin: RACCOON_ROOT,
   Referer: `${RACCOON_ROOT}/work/home?lang=zh`,
+  Accept: "application/json",
 }
 
 export class RaccoonManualClaimRequiredError extends Error {
@@ -341,6 +343,70 @@ export async function verifyRaccoonDailyClaim(uid: string, beforeBalance?: numbe
   return false
 }
 
+type DirectClaimResult =
+  | { outcome: "granted"; points: number }
+  | { outcome: "already" }
+  | { outcome: "manual" }
+  | { outcome: "failed"; message: string }
+
+function isCaptchaGate(code: unknown, msg: string): boolean {
+  const num = Number(code)
+  if (num === 1000201 || num === 100000) return true
+  return /重新验证|验证失败|captcha/i.test(msg)
+}
+
+async function rawRaccoonPostJson(path: string, token: string, payload: unknown): Promise<{ status: number; ok: boolean; body: any }> {
+  const response = await fetch(`${RACCOON_ROOT}${path}`, {
+    method: "POST",
+    timeout: 25,
+    handleRedirect: async () => null,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      ...RACCOON_WEB_HEADERS,
+    },
+    body: JSON.stringify(payload),
+  })
+  const text = await response.text()
+  let body: any = null
+  try { body = JSON.parse(text) } catch { body = null }
+  return { status: response.status, ok: response.ok, body }
+}
+
+async function tryDirectRaccoonDailyClaim(token: string): Promise<DirectClaimResult> {
+  const prep = await rawRaccoonPostJson("/api/web/points/v2/daily-claim/prepare", token, {})
+  if (!prep.ok || !businessOK(prep.body)) {
+    const code = prep.body?.code
+    const msg = String(prep.body?.message ?? prep.body?.msg ?? prep.body?.error ?? "")
+    if (isCaptchaGate(code, msg)) return { outcome: "manual" }
+    return { outcome: "failed", message: `Codebuddy每日积分准备接口未成功（HTTP ${prep.status}）` }
+  }
+  const claimToken = typeof prep.body?.data?.claim_token === "string" ? prep.body.data.claim_token.trim() : ""
+  if (!claimToken) return { outcome: "already" }
+
+  const claim = await rawRaccoonPostJson("/api/web/points/v2/daily-claim", token, {
+    claim_token: claimToken,
+    captcha_param: "",
+  })
+  const code = claim.body?.code
+  const msg = String(claim.body?.message ?? claim.body?.msg ?? claim.body?.error ?? "")
+  if (!claim.ok || !businessOK(claim.body)) {
+    if (isCaptchaGate(code, msg)) return { outcome: "manual" }
+    const num = Number(code)
+    if (num === 1000202 || num === 1000208) {
+      return { outcome: "failed", message: "小浣熊验证服务暂不可用，请稍后重试" }
+    }
+    return { outcome: "failed", message: `Codebuddy每日积分领取未成功（HTTP ${claim.status}）` }
+  }
+  const data = claim.body?.data
+  if (data && typeof data === "object" && !Array.isArray(data) && Object.hasOwn(data, "granted_points")) {
+    const granted = Number(data.granted_points)
+    if (Number.isFinite(granted) && granted > 0) return { outcome: "granted", points: granted }
+    if (Number.isFinite(granted) && granted <= 0) return { outcome: "already" }
+  }
+  return { outcome: "failed", message: "Codebuddy未返回有效的领取积分结果" }
+}
+
 const checkins = new Map<string, Promise<void>>()
 export async function checkinRaccoon(uid: string, options?: { force?: boolean }): Promise<void> {
   const day = todayInChina(), key = `${uid}:${day}`
@@ -365,9 +431,29 @@ export async function checkinRaccoon(uid: string, options?: { force?: boolean })
       markConfirmedCheckin(uid, day, after)
       return
     }
-    if (claimState === "claimable") {
+
+    // Attempt direct 2-step API claim (prepare -> daily-claim) before falling back to WebView.
+    const direct = await tryDirectRaccoonDailyClaim(account.accessToken).catch(() => ({ outcome: "failed", message: "" } as DirectClaimResult))
+    if (version === null || accountCredentialVersion(uid) !== version) throw new Error("Codebuddy账户已移除或凭据已更新，请重试")
+    if (direct.outcome === "granted") {
+      const after = await raccoonBalance(account).catch(() => undefined)
+      markConfirmedCheckin(uid, day, after)
+      return
+    }
+    if (direct.outcome === "already") {
+      const after = await raccoonBalance(account).catch(() => undefined)
+      const balanceIncreased = typeof beforeBalance === "number" && typeof after === "number" && after > beforeBalance
+      if (claimState !== "claimable" || balanceIncreased || await hasTodayDailyGrant(account.accessToken, day)) {
+        markConfirmedCheckin(uid, day, after)
+        return
+      }
+    }
+    if (direct.outcome === "manual") {
       clearFalseCheckin(uid, day)
-      throw new RaccoonManualClaimRequiredError("Codebuddy 需在官网网页端手动领取每日积分（含滑块验证）")
+      throw new RaccoonManualClaimRequiredError("Codebuddy 需在官网网页端完成人机验证后领取每日积分")
+    }
+    if (direct.outcome === "failed" && direct.message && claimState === "claimable") {
+      throw new Error(direct.message)
     }
 
     // Non-grayscaled / legacy flow: send login heartbeat, then verify actual daily_grant or balance increase.
