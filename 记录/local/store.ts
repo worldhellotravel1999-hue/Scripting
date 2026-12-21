@@ -338,6 +338,7 @@ export function syncCloudCredentialsTick(): { added: number; removed: number; cl
   // Only run reconcile if there are local-scoped keys to clean up or newly added accounts.
   const localKeys = Keychain.keys(keychainOptions(false)).filter(key => key.startsWith(SECRET))
   const removed = (added > 0 || localKeys.length > 0) ? reconcileSyncedCredentials().removed : 0
+  invalidateCredentialCache()
   return { added, removed, cloudCount: cloudUids.size }
 }
 
@@ -402,14 +403,17 @@ function credentialEntry(uid: string, items = accounts()): { key: string; raw: s
     return value?.uid === uid ? { key, raw: raw!, value } : null
   }
   const active = credentialSyncEnabled()
-  let best: { key: string; raw: string; value: Credential } | null = null
   for (const synchronizable of [active, !active]) {
+    let best: { key: string; raw: string; value: Credential } | null = null
     for (const key of new Set([synchronizable ? cloudSecretKey(uid, nickname) : secretKey(uid, nickname), SECRET + uid, ...secretKeys(uid, synchronizable, items)])) {
       const found = read(key, synchronizable)
       if (found && (!best || newerCredential(found.value, best.value))) best = found
     }
+    // Once the active Keychain scope has a valid credential, never let a stale entry
+    // from the inactive scope (local vs iCloud) override it.
+    if (best) return best
   }
-  return best
+  return null
 }
 
 export function credential(uid: string, bypassCache = false): Credential | null {
@@ -439,17 +443,26 @@ export function saveCredential(value: Credential) {
   const sameBillingAccount = existing?.site === value.site && existing.enterpriseId === value.enterpriseId
   const receivedAvatar = normalizeAvatarUrl(value.avatarUrl)
   const avatarUrl = receivedAvatar ?? (sameBillingAccount ? existing.avatarUrl : undefined)
-  // A reauthorization or import can omit the refresh token; keep the readable one rather than
-  // turning a renewable sign-in into one that needs a new login every time the access token lapses.
-  const refreshToken = value.site === "raccoon" && value.authKind === "iam" ? "" : value.refreshToken || current?.refreshToken || ""
+  // Only inherit the previous refreshToken when updating metadata for the same accessToken;
+  // on reauthorization (new accessToken), never mix a fresh accessToken with a stale/revoked refreshToken.
+  const sameToken = sameBillingAccount && !!current && value.accessToken === current.accessToken
+  const refreshToken = value.site === "raccoon" && value.authKind === "iam"
+    ? ""
+    : value.refreshToken || (sameToken ? current.refreshToken : "") || ""
   const domain = value.domain || (sameBillingAccount ? current?.domain : "") || ""
   const raw = JSON.stringify({ ...value, refreshToken, domain, avatarUrl, savedAt: Math.max(Date.now(), (current?.savedAt ?? 0) + 1) })
   if (!parsedCredential(raw)) throw new Error("登录凭据格式异常")
-  if (!Keychain.set(key, raw, keychainWriteOptions(synchronizable))) throw new Error("凭据保存失败")
-  if (Keychain.get(key, options) !== raw) {
+  const writeOpts = keychainWriteOptions(synchronizable)
+  let wrote = Keychain.set(key, raw, writeOpts) && Keychain.get(key, options) === raw
+  if (!wrote) {
+    // Reinstall/upgrade can leave a Keychain item with different accessibility attributes; remove and rewrite cleanly.
+    try { Keychain.remove(key, options) } catch {}
+    wrote = Keychain.set(key, raw, writeOpts) && Keychain.get(key, options) === raw
+  }
+  if (!wrote) {
     if (previous === null) Keychain.remove(key, options)
-    else Keychain.set(key, previous, keychainWriteOptions(synchronizable))
-    throw new Error("凭据保存后无法读取")
+    else Keychain.set(key, previous, writeOpts)
+    throw new Error("凭据保存后无法读取，请重试")
   }
   const updated = { ...(sameBillingAccount ? existing : undefined), uid: value.uid, nickname: value.nickname, site: value.site,
     ...(receivedAvatar ? { avatarUrl, avatarCheckedAt: Date.now() } : {}), enterpriseId: value.enterpriseId,
@@ -488,9 +501,22 @@ export function saveCredential(value: Credential) {
     }
     try { reconcileSyncedCredentials(value.uid) }
     catch { console.warn("旧本机凭据暂未清理") }
+    // Ensure no stale duplicate keys remain in either scope after verified cloud write.
+    for (const oldKey of oldKeys) if (oldKey !== key) try { Keychain.remove(oldKey, options) } catch {}
+    for (const localKey of secretKeys(value.uid, false, oldAccounts)) try { Keychain.remove(localKey, keychainOptions(false)) } catch {}
   }
   bumpCredentialVersion(value.uid)
-  if (!synchronizable) for (const oldKey of oldKeys) if (oldKey !== key) Keychain.remove(oldKey, options)
+  if (!synchronizable) for (const oldKey of oldKeys) if (oldKey !== key) try { Keychain.remove(oldKey, options) } catch {}
+  if (!sameToken) {
+    try {
+      const locks = modelLocks()
+      const filtered = locks.filter(item => item.uid !== value.uid)
+      if (filtered.length !== locks.length) {
+        Storage.set(MODEL_LOCKS, filtered)
+        invalidateLocksCache()
+      }
+    } catch { console.warn("清理重新授权账号的模型锁失败") }
+  }
   notifyStore("accounts")
 }
 
