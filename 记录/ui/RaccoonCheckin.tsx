@@ -35,7 +35,7 @@ export function useRaccoonCheckin() {
           } catch (error) {
             if (error instanceof RaccoonManualClaimRequiredError) {
               const claimed = await openRaccoonWebCheckin(item.uid)
-              if (!claimed) throw new Error("尚未完成官网每日积分领取，请点击图标重试")
+              if (!claimed) throw new Error("今日积分尚未领取成功，请点击小浣熊图标重试")
             } else {
               throw error
             }

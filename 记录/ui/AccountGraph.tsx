@@ -1,8 +1,7 @@
-import { Rectangle, VStack, useEffect, useState, type DynamicShapeStyle, type VirtualNode } from "scripting"
+import { VStack, useState, type VirtualNode } from "scripting"
 import type { AccountProvider } from "./accountGraphLayout"
 import { AccountFlowTopology, type AccountFlowNode } from "./AccountFlowTree"
-import { AccountMenuRow, accountPlatforms, type AccountRowPresentation } from "./AccountMenuRow"
-import { modelPalette } from "./DashboardTheme"
+import { AccountMenuRow, type AccountRowPresentation } from "./AccountMenuRow"
 
 export type GraphNotice = { message?: string; error?: string; busy?: boolean; waiting?: boolean }
 
@@ -43,36 +42,11 @@ export function AccountGraphCard({ provider, header, notice, choices, extraNodes
     action: rowAction(action, setFailure), content: <AccountMenuRow accent={provider} {...row} />,
   }))
   const mergedNodes = extraNodes?.length ? [...choiceNodes, ...extraNodes] : choiceNodes
-  const [headerShown, setHeaderShown] = useState(false)
-  const hasTop = !!header || !!message
-  const lineTone: DynamicShapeStyle = provider ? accountPlatforms[provider].ink : modelPalette.accent
-  useEffect(() => {
-    setHeaderShown(false)
-    const timer = setTimeout(() => { try { setHeaderShown(true) } catch {} }, 24)
-    return () => clearTimeout(timer)
-  }, [provider, hasTop])
-  return <VStack key={provider ? `account-card-${provider}` : undefined} alignment="leading" spacing={0}
+  return <VStack key={provider ? `account-card-${provider}` : undefined} alignment="leading" spacing={6}
     frame={{ maxWidth: "infinity", alignment: "leading" }} transition={Transition.opacity()}>
-    {!!header && <VStack spacing={0} padding={{ bottom: message ? 6 : 0 }}
-      frame={{ minWidth: 0, maxWidth: "infinity", alignment: "leading" }}
-      opacity={headerShown ? 1 : 0}
-      scaleEffect={headerShown ? 1 : 0.94}
-      offset={{ x: 0, y: headerShown ? 0 : -4 }}
-      animation={{ animation: Animation.spring({ duration: 0.34, bounce: 0.16 }), value: headerShown }}>{header}</VStack>}
-    {!!message && <VStack spacing={0} frame={{ minWidth: 0, maxWidth: "infinity", alignment: "leading" }}
-      opacity={headerShown ? 1 : 0}
-      scaleEffect={headerShown ? 1 : 0.95}
-      animation={{ animation: Animation.spring({ duration: 0.32, bounce: 0.16 }), value: headerShown }}>
-      <AccountMenuRow icon={error ? "error" : "waiting"} title={error ? "操作未完成" : message}
-        subtitle={error ? message : undefined} danger={!!error} accent={provider} />
-    </VStack>}
-    {hasTop && !!mergedNodes.length && <VStack spacing={0} frame={{ minWidth: 0, maxWidth: "infinity", alignment: "center" }}
-      allowsHitTesting={false} accessibilityHidden>
-      <Rectangle fill={lineTone} opacity={headerShown ? 0.84 : 0}
-        frame={{ width: 1.25, height: 8 }}
-        scaleEffect={{ x: 1, y: headerShown ? 1 : 0, anchor: "top" }}
-        animation={{ animation: Animation.easeOut(0.18), value: headerShown }} />
-    </VStack>}
+    {!!header && <VStack spacing={0} frame={{ minWidth: 0, maxWidth: "infinity", alignment: "leading" }}>{header}</VStack>}
+    {!!message && <AccountMenuRow icon={error ? "error" : "waiting"} title={error ? "操作未完成" : message}
+      subtitle={error ? message : undefined} danger={!!error} accent={provider} />}
     {!!mergedNodes.length && <AccountFlowTopology key={`${provider ?? "default"}-${mergedNodes.map(node => node.key).join("|")}`} provider={provider} nodes={mergedNodes} columns={columns} />}
   </VStack>
 }

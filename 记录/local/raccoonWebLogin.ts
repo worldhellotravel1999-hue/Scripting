@@ -1,6 +1,6 @@
 import { AbortController, type AbortSignal } from "scripting"
 import { accountCredentialGeneration, accountCredentialVersion, accounts, captureCredentialGenerations, credential, saveCredential, saveCredentialIfCurrent, type Credential } from "./store"
-import { RACCOON_ROOT, RaccoonError, raccoonBalance, raccoonUserInfo, verifyRaccoonDailyClaim } from "./raccoon"
+import { RACCOON_ROOT, RaccoonError, confirmRaccoonClaimed, freshRaccoonCredential, raccoonBalance, raccoonUserInfo, verifyRaccoonDailyClaim } from "./raccoon"
 
 // Confirmed from the public official login SSR. /login/16 forces a /work redirect.
 export const RACCOON_WEB_LOGIN_URL = `${RACCOON_ROOT}/login?lang=zh&redirect_url=%2Faccount`
@@ -326,54 +326,365 @@ export async function signInRaccoonOnWeb(expectedUid?: string, signal?: AbortSig
   }
 }
 
-export const RACCOON_WEB_CHECKIN_URL = `${RACCOON_ROOT}/work/home?lang=zh`
+export const RACCOON_WEB_CHECKIN_URL = `${RACCOON_ROOT}/work`
 
-/** Opens the official Raccoon workspace page for manual daily-point claim (with slider CAPTCHA),
- *  then verifies whether today's daily points were actually granted. */
+type WebClaimStatus = {
+  state: "running" | "popup" | "claimed" | "already" | "error"
+  points?: number
+  msg?: string
+}
+
+const RACCOON_DESKTOP_SAFARI_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+
+function buildRaccoonClaimScript(accessToken: string, authKind: "iam" | "legacy" | undefined): string {
+  const tokenJson = JSON.stringify(accessToken)
+  const kindJson = JSON.stringify(authKind === "iam" ? "iam" : "legacy")
+  return `
+(function() {
+  if (window.__wfClaimStarted) return window.__wfClaimStatus || { state: "running" };
+  window.__wfClaimStarted = true;
+  window.__wfClaimStatus = { state: "running" };
+  var TK = ${tokenJson};
+  var KIND = ${kindJson};
+  try {
+    if (KIND === "iam") {
+      localStorage.setItem("xhx_token", TK);
+      sessionStorage.setItem("xhx_token", TK);
+    } else {
+      localStorage.setItem("raccoon_token", TK);
+      sessionStorage.setItem("raccoon_token", TK);
+    }
+  } catch (e) {}
+  var H = {
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "Authorization": "Bearer " + TK,
+    "X-Client-Platform": "web",
+    "X-Raccoon-Language": "zh"
+  };
+  function popupVisible() {
+    var pop = document.getElementById("aliyunCaptcha-window-popup");
+    if (!pop) return false;
+    var rects = pop.getClientRects();
+    if (!rects || !rects.length) return false;
+    var st = window.getComputedStyle(pop);
+    return st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity || "1") > 0.01;
+  }
+  (async function() {
+    var obsTimer = null;
+    try {
+      window.AliyunCaptchaConfig = window.AliyunCaptchaConfig || { region: "cn", prefix: "hk1r5l" };
+      if (!window.initAliyunCaptcha) {
+        await new Promise(function(resolve, reject) {
+          var existing = document.querySelector('script[src*="AliyunCaptcha.js"]');
+          var s = existing || document.createElement("script");
+          var t = setTimeout(function() { reject(new Error("sdk-timeout")); }, 15000);
+          function done() {
+            clearTimeout(t);
+            if (window.initAliyunCaptcha) resolve();
+            else reject(new Error("sdk-load"));
+          }
+          s.addEventListener("load", done, { once: true });
+          s.addEventListener("error", function() { clearTimeout(t); reject(new Error("sdk-load")); }, { once: true });
+          if (!existing) {
+            s.src = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
+            s.async = true;
+            (document.head || document.documentElement).appendChild(s);
+          } else if (window.initAliyunCaptcha) {
+            done();
+          }
+        });
+      }
+      var prepResp = await fetch("/api/web/points/v2/daily-claim/prepare", {
+        method: "POST",
+        credentials: "include",
+        headers: H,
+        body: "{}"
+      });
+      var prep = await prepResp.json().catch(function() { return null; });
+      var prepCode = prep && typeof prep.code !== "undefined" ? Number(prep.code) : -1;
+      if (prepCode === 1000204) {
+        window.__wfClaimStatus = { state: "already", points: 0 };
+        return;
+      }
+      if (prepCode !== 0 && prepCode !== 200) {
+        window.__wfClaimStatus = { state: "error", msg: (prep && (prep.message || prep.msg)) || ("prepare-" + prepCode) };
+        return;
+      }
+      var tok = prep && prep.data && prep.data.claim_token;
+      if (!tok) {
+        window.__wfClaimStatus = { state: "already", points: 0 };
+        return;
+      }
+      var el = document.getElementById("wfCap");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "wfCap";
+        el.style.cssText = "position:fixed;left:0;top:0;z-index:2147483646;";
+        (document.body || document.documentElement).appendChild(el);
+      }
+      var btn = document.getElementById("wfCapBtn");
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.id = "wfCapBtn";
+        btn.type = "button";
+        btn.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;";
+        (document.body || document.documentElement).appendChild(btn);
+      }
+      obsTimer = setInterval(function() {
+        if (window.__wfClaimStatus && (window.__wfClaimStatus.state === "running" || window.__wfClaimStatus.state === "popup")) {
+          if (popupVisible()) window.__wfClaimStatus = { state: "popup" };
+        }
+      }, 250);
+      await new Promise(function(resolve, reject) {
+        var settled = false;
+        var timeoutId = setTimeout(function() {
+          if (!settled) {
+            settled = true;
+            reject(new Error("captcha-timeout"));
+          }
+        }, 55000);
+        function finishOk(pts, already) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          window.__wfClaimStatus = already ? { state: "already", points: 0 } : { state: "claimed", points: pts };
+          resolve();
+        }
+        function finishErr(msg) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          reject(new Error(msg));
+        }
+        try {
+          window.initAliyunCaptcha({
+            SceneId: "1pkmy0x3",
+            prefix: "hk1r5l",
+            mode: "popup",
+            element: "#wfCap",
+            button: "#wfCapBtn",
+            language: "cn",
+            slideStyle: { width: 320, height: 40 },
+            rem: Math.min(1, Math.max(0.75, ((window.innerWidth || 360) - 32) / 320)),
+            getInstance: function(inst) {
+              window.__wfCapInst = inst;
+              setTimeout(function() {
+                if (!settled) {
+                  try { btn.click(); } catch (e) {}
+                }
+              }, 350);
+            },
+            captchaVerifyCallback: async function(captchaParam) {
+              try {
+                var cResp = await fetch("/api/web/points/v2/daily-claim", {
+                  method: "POST",
+                  credentials: "include",
+                  headers: H,
+                  body: JSON.stringify({ claim_token: tok, captcha_param: captchaParam })
+                });
+                var c = await cResp.json().catch(function() { return null; });
+                var code = c && typeof c.code !== "undefined" ? Number(c.code) : -1;
+                if (code === 0 || code === 200) {
+                  var g = Number(c && c.data && c.data.granted_points) || 0;
+                  finishOk(g, g <= 0);
+                  return { captchaResult: true, bizResult: true };
+                }
+                if (code === 1000204) {
+                  finishOk(0, true);
+                  return { captchaResult: true, bizResult: true };
+                }
+                if (code === 1000201) {
+                  window.__wfClaimStatus = { state: "popup" };
+                  return { captchaResult: false, bizResult: false };
+                }
+                finishErr((c && (c.message || c.msg)) || ("claim-" + code));
+                return { captchaResult: code === 1000206, bizResult: false };
+              } catch (err) {
+                finishErr(err && err.message ? err.message : String(err));
+                return { captchaResult: false, bizResult: false };
+              }
+            },
+            onBizResultCallback: function() {},
+            onError: function(err) {
+              finishErr("captcha-error:" + (err && (err.msg || err.message || err.code) || String(err)));
+            },
+            onClose: function() {
+              if (!settled && window.__wfClaimStatus && window.__wfClaimStatus.state === "popup") {
+                finishErr("user-closed-captcha");
+              }
+            }
+          });
+        } catch (err) {
+          finishErr(err && err.message ? err.message : String(err));
+        }
+        setTimeout(function() {
+          if (!settled && !window.__wfCapInst) {
+            try { btn.click(); } catch (e) {}
+          }
+        }, 900);
+      });
+    } catch (err) {
+      if (!window.__wfClaimStatus || (window.__wfClaimStatus.state !== "claimed" && window.__wfClaimStatus.state !== "already")) {
+        window.__wfClaimStatus = { state: "error", msg: err && err.message ? err.message : String(err) };
+      }
+    } finally {
+      if (obsTimer !== null) clearInterval(obsTimer);
+    }
+  })();
+  return window.__wfClaimStatus;
+})();
+`
+}
+
+async function seedRaccoonWebCookies(web: WebViewController, account: Credential): Promise<void> {
+  const expiresDate = new Date(Date.now() + 7 * 86_400_000)
+  const primaryName = account.authKind === "iam" ? "xhx_token" : "raccoon_token"
+  const cookies: Array<{ name: string; value: string; domain: string }> = [
+    { name: primaryName, value: account.accessToken, domain: ".xiaohuanxiong.com" },
+    { name: primaryName, value: account.accessToken, domain: "xiaohuanxiong.com" },
+  ]
+  if (account.authKind !== "iam" && account.refreshToken) {
+    cookies.push(
+      { name: "raccoon_refresh_token", value: account.refreshToken, domain: ".xiaohuanxiong.com" },
+      { name: "raccoon_refresh_token", value: account.refreshToken, domain: "xiaohuanxiong.com" },
+    )
+  }
+  for (const item of cookies) {
+    try {
+      await web.setCookie({
+        name: item.name,
+        value: item.value,
+        domain: item.domain,
+        path: "/",
+        isSecure: true,
+        isHTTPOnly: false,
+        isSessionOnly: false,
+        expiresDate,
+      })
+    } catch { /* Compatible fallback if an older runtime rejects optional cookie attributes. */ }
+  }
+}
+
+/** Runs the Raccoon daily-point claim inside an isolated WebView context (matching raccoon-gateway WBClaimRunner):
+ *  injects account cookies + desktop layout so mobile "official App required" gates never trigger,
+ *  passes AliyunCaptcha 2.0 silently in the background when risk score permits, and only presents
+ *  the WebView modal if an interactive slider CAPTCHA popup actually appears. */
 export async function openRaccoonWebCheckin(uid: string): Promise<boolean> {
   if (activeWebLogin) throw new WebLoginFailure("Codebuddy网页窗口正在使用中，请先关闭当前页面")
-  const saved = credential(uid)
-  if (!saved || saved.site !== "raccoon" || accountCredentialVersion(uid) === null) {
+  const account = await freshRaccoonCredential(uid)
+  if (!account || account.site !== "raccoon" || accountCredentialVersion(uid) === null) {
     throw new WebLoginFailure("所选Codebuddy账户已移除，请重新添加")
   }
-  const beforeBalance = await raccoonBalance(saved).catch(() => accounts().find(item => item.uid === uid)?.credits)
+  const beforeBalance = await raccoonBalance(account).catch(() => accounts().find(item => item.uid === uid)?.credits)
   let web: WebViewController
-  try { web = new WebViewController() }
-  catch { throw new WebLoginFailure("网页签到窗口不可用，请前往 xiaohuanxiong.com 手动领取积分") }
-  activeWebLogin = true
-  let claimed = false
-  let polling = false
-  let closed = false
-  let timer: ReturnType<typeof setInterval> | null = null
-  const stopPolling = () => {
-    closed = true
-    if (timer !== null) {
-      clearInterval(timer)
-      timer = null
-    }
-  }
   try {
-    void web.loadURL(RACCOON_WEB_CHECKIN_URL).catch(() => {})
-    timer = setInterval(() => {
-      if (closed || polling) return
-      polling = true
-      void verifyRaccoonDailyClaim(uid, beforeBalance)
-        .then(ok => {
-          if (ok && !closed) {
-            claimed = true
-            stopPolling()
-            try { web.dismiss() } catch {}
-          }
-        })
-        .catch(() => {})
-        .finally(() => { polling = false })
-    }, 2_500)
-    await web.present({ navigationTitle: "CodeBuddy 领取每日积分" })
+    web = new WebViewController({
+      ephemeral: true,
+      preferredContentMode: "desktop",
+      settings: {
+        inactiveSchedulingPolicy: "none",
+        customUserAgent: RACCOON_DESKTOP_SAFARI_UA,
+      },
+    })
+  } catch {
+    try { web = new WebViewController({ ephemeral: true }) }
+    catch { throw new WebLoginFailure("网页签到窗口不可用，请更新 Scripting 后重试") }
+  }
+  activeWebLogin = true
+  let presented = false
+  let presentDone: Promise<void> | null = null
+  let dismissedByUser = false
+  try {
+    try {
+      await web.setSettings({
+        inactiveSchedulingPolicy: "none",
+        customUserAgent: RACCOON_DESKTOP_SAFARI_UA,
+      })
+    } catch {
+      try { web.setCustomUserAgent(RACCOON_DESKTOP_SAFARI_UA) } catch {}
+    }
+    await seedRaccoonWebCookies(web, account)
+    const loaded = await Promise.race([
+      web.loadURL(RACCOON_WEB_CHECKIN_URL).catch(() => false),
+      new Promise<boolean>(resolve => setTimeout(() => resolve(false), 20_000)),
+    ])
+    if (!loaded) {
+      await Promise.race([
+        web.waitForLoad({ timeout: 8 }).catch(() => false),
+        new Promise<boolean>(resolve => setTimeout(() => resolve(false), 8_500)),
+      ])
+    }
+    const claimScript = buildRaccoonClaimScript(account.accessToken, account.authKind)
+    await web.evaluateJavaScript(`return ${claimScript}`).catch(() => null)
+
+    const presentIfNeeded = () => {
+      if (presented) return
+      presented = true
+      presentDone = web.present({ navigationTitle: "CodeBuddy 安全验证领取" }).then(() => {
+        dismissedByUser = true
+      }).catch(() => {
+        dismissedByUser = true
+      })
+    }
+
+    const silentDeadline = Date.now() + 8_000
+    const hardDeadline = Date.now() + 65_000
+    while (Date.now() < hardDeadline) {
+      if (presented && dismissedByUser) break
+      await new Promise<void>(resolve => setTimeout(resolve, 400))
+      let status: WebClaimStatus | null = null
+      try {
+        status = await web.evaluateJavaScript<WebClaimStatus | null>(
+          `return window.__wfClaimStatus || (window.__wfClaimStarted ? { state: "running" } : null)`
+        )
+      } catch {
+        status = null
+      }
+      if (!status) {
+        // Navigation/redirect may have replaced the document once; re-inject on xiaohuanxiong.com.
+        try {
+          await web.evaluateJavaScript(`if (location.hostname.endsWith("xiaohuanxiong.com")) { ${claimScript} }`)
+        } catch {}
+        if (Date.now() > silentDeadline && !presented) presentIfNeeded()
+        continue
+      }
+      if (status.state === "claimed" || status.state === "already") {
+        if (presented) {
+          try { web.dismiss() } catch {}
+        }
+        await confirmRaccoonClaimed(uid)
+        return true
+      }
+      if (status.state === "popup") {
+        presentIfNeeded()
+        continue
+      }
+      if (status.state === "error") {
+        // If silent injection failed (e.g. CSP or captcha widget needs visible viewport), open page for user once.
+        if (!presented && status.msg !== "user-closed-captcha") {
+          presentIfNeeded()
+          try {
+            await web.evaluateJavaScript(`window.__wfClaimStarted = false; window.__wfClaimStatus = null;`)
+            await web.evaluateJavaScript(`return ${claimScript}`)
+          } catch {}
+          continue
+        }
+        break
+      }
+      if (Date.now() > silentDeadline && !presented) {
+        presentIfNeeded()
+      }
+    }
+    if (presented && presentDone && !dismissedByUser) {
+      try { web.dismiss() } catch {}
+      await Promise.race([presentDone, new Promise<void>(resolve => setTimeout(resolve, 1_500))])
+    }
   } finally {
-    stopPolling()
+    try { web.dismiss() } catch {}
     try { web.dispose() } catch {}
     activeWebLogin = false
   }
-  if (claimed) return true
   return verifyRaccoonDailyClaim(uid, beforeBalance)
 }

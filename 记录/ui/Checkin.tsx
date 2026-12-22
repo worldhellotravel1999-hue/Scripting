@@ -224,7 +224,7 @@ function CheckinButton({ progress }: { progress: AccountCheckin }) {
   const blocked = !total || busy || (source !== "code" && done)
   return <ZStack>
     <PressButton title={`${name} ${failed ? "重试签到" : done && source === "code" ? "核验签到" : "签到"}`} value={saving ? "正在更新签到记录" : status}
-      disabled={blocked} action={checkInAll} hint={blocked ? undefined : done && source === "code" ? `核验 ${name} 今日积分到账并在需要时打开官网领取` : `仅签到 ${name} 今天还未签到的账户`}>
+      disabled={blocked} action={checkInAll} hint={blocked ? undefined : done && source === "code" ? `核验 ${name} 今日积分到账并在需要时自动补领` : `仅签到 ${name} 今天还未签到的账户`}>
       <ZStack frame={{ width: layout.accountControlWidth, height: layout.hitTarget }} contentShape="rect" accessibilityHidden>
         <CheckinMark source={source} opacity={busy ? 0.3 : 1} />
       </ZStack>
