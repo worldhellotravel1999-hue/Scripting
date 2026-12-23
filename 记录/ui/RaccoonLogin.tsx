@@ -69,9 +69,9 @@ export function useRaccoonLogin(onChanged: () => void) {
     show, close, start: () => run("web"), importFromKeychain: () => run("import") }
 }
 
-export function RaccoonLoginControls({ login, count, disabled = false, embedded = false, graph = false, extraNodes }: {
+export function RaccoonLoginControls({ login, count, disabled = false, embedded = false, graph = false, extraNodes, closing = false }: {
   login: ReturnType<typeof useRaccoonLogin>; count: number; disabled?: boolean; embedded?: boolean; graph?: boolean
-  extraNodes?: AccountFlowNode[]
+  extraNodes?: AccountFlowNode[]; closing?: boolean
 }) {
   const blocked = disabled || login.busy
   const graphBlocked = useRef(blocked)
@@ -82,7 +82,7 @@ export function RaccoonLoginControls({ login, count, disabled = false, embedded 
     return () => { graphMounted.current = false }
   }, [])
   if (login.pending) return <AccountConfirmation provider="raccoon" decision={login.pending} kind="replace" />
-  if (graph) return <AccountGraphCard provider="raccoon"
+  if (graph) return <AccountGraphCard provider="raccoon" closing={closing}
     extraNodes={!login.open ? extraNodes : undefined}
     notice={{ busy: login.busy, error: login.error, message: login.busy
       ? (login.operation === "import" ? "正在读取钥匙串…" : "正在打开官网登录，完成后将自动保存…")
@@ -92,7 +92,7 @@ export function RaccoonLoginControls({ login, count, disabled = false, embedded 
         busy: login.operation === "web", disabled: blocked, action: () => { if (graphMounted.current && !graphBlocked.current) return login.start() } },
       { icon: "key", title: "钥匙串导入", disclosure: true, variant: "action", label: "从钥匙串导入", detail: "读取已保存的登录凭据",
         busy: login.operation === "import", disabled: blocked, action: () => { if (graphMounted.current && !graphBlocked.current) return login.importFromKeychain() } },
-      ...(login.open ? [{ icon: "back" as const, title: "返回", variant: "ghost" as const, label: "返回账号管理", disabled: login.busy,
+      ...(login.open ? [{ icon: "back" as const, title: "返回", variant: "ghost" as const, retract: true, label: "返回账号管理", disabled: login.busy,
         action: () => { if (graphMounted.current && !login.busy) login.close() } }] : []),
     ]} />
   return <VStack alignment="leading" spacing={6} frame={{ maxWidth: "infinity", alignment: "leading" }}>

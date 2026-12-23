@@ -1,6 +1,6 @@
-import { ChatUpstreamError, completeChat, streamChat, type ChatRequest } from "./chat"
+import { ChatUpstreamError, completeChat, streamChatBatch, type ChatRequest } from "./chat"
 import { previousMessages, rememberResponse, responsesFromChat, ResponsesStream, storeResponse, storedResponse, toChatRequest } from "./responses"
-import { accountRotationEnabled, accounts, addressHost, fixedAccountUid, listenPort, modelCatalog, modelCatalogNeedsRefresh, modelIds, serviceEnabled, setAllAccountsEnabled, setServiceEnabled } from "./store"
+import { accountRotationEnabled, accounts, addressHost, apiModels, fixedAccountUid, listenPort, modelCatalog, modelCatalogNeedsRefresh, serviceEnabled, setAllAccountsEnabled, setServiceEnabled } from "./store"
 import { refreshModelCatalog, timeOrderedId } from "./upstream"
 import { endServiceActivity, resetServiceActivityDismissed, serviceActivityDismissed, serviceActivityReason, showServiceActivity } from "./serviceActivity"
 import { clearPendingStop, pendingStopId } from "./serviceControl"
@@ -188,16 +188,17 @@ async function handleResponses(request: HttpInput, reply: HttpReply, payload: Re
     const encoder = new ResponsesStream(model, historyMessages)
     try {
       await withSseHeartbeat(reply, async () => {
-        for (const event of encoder.start()) await reply.namedEvent(event.name, event.data)
-        const result = await streamChat(converted, async event => {
-          for (const item of encoder.delta(event)) await reply.namedEvent(item.name, item.data)
+        await reply.namedEvents(encoder.start())
+        const result = await streamChatBatch(converted, async events => {
+          const items = events.flatMap(event => encoder.delta(event))
+          if (items.length) await reply.namedEvents(items)
         }, reply.signal)
-        for (const item of encoder.finish(result.usage)) await reply.namedEvent(item.name, item.data)
+        await reply.namedEvents(encoder.finish(result.usage))
       })
     } catch (error) {
       if (!reply.signal.aborted) {
         const message = error instanceof Error ? error.message : String(error)
-        for (const item of encoder.fail(message, responsesErrorCode(error))) await reply.namedEvent(item.name, item.data).catch(() => {})
+        await reply.namedEvents(encoder.fail(message, responsesErrorCode(error))).catch(() => {})
       }
     } finally { encoder.cancel() }
     await reply.endEvents(false)
@@ -212,6 +213,10 @@ async function handleResponses(request: HttpInput, reply: HttpReply, payload: Re
 
 async function handleApi(request: HttpInput, reply: HttpReply): Promise<void> {
   const path = routePath(request.path)
+  if (path === "/healthz") {
+    if (request.method !== "GET") return reply.json(405, errorBody(405, "仅支持 GET"))
+    return reply.json(200, { ok: true, service: "WorkFree", port: server?.port ?? listenPort(), runId })
+  }
   if (path === "/v1/models") {
     if (request.method !== "GET") return reply.json(405, errorBody(405, "仅支持 GET"))
     try {
@@ -219,8 +224,8 @@ async function handleApi(request: HttpInput, reply: HttpReply): Promise<void> {
         try { await ensureModelCatalog() }
         catch (error) { if (!modelCatalog().length) throw error }
       }
-      const ids = modelIds(accountRotationEnabled() ? undefined : fixedAccountUid())
-      return reply.json(200, { object: "list", data: ids.map(id => ({ id, object: "model", owned_by: id.startsWith("sn:") ? "Codebuddy" : id.startsWith("cn:") ? "Workbuddy" : "Workbuddy AI" })) })
+      const data = apiModels(accountRotationEnabled() ? undefined : fixedAccountUid())
+      return reply.json(200, { object: "list", data })
     } catch (error) { return reply.json(502, errorBody(502, error instanceof Error ? error.message : String(error))) }
   }
   if (path !== "/v1/chat/completions" && path !== "/v1/responses" && !path.startsWith("/v1/responses/")) {
@@ -252,7 +257,11 @@ async function handleApi(request: HttpInput, reply: HttpReply): Promise<void> {
     if (payload.stream === true) {
       await withSseHeartbeat(reply, async () => {
         const includeUsage = (payload.stream_options as { include_usage?: boolean } | undefined)?.include_usage === true
-        const result = await streamChat(payload, event => reply.event(includeUsage ? { ...event, usage: null } : event), reply.signal)
+        const result = await streamChatBatch(
+          payload,
+          events => reply.events(includeUsage ? events.map(event => ({ ...event, usage: null })) : events),
+          reply.signal,
+        )
         const usage = chatUsageChunk(result, includeUsage)
         if (usage) await reply.event(usage)
       })
