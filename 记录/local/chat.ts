@@ -13,14 +13,15 @@ import {
 import { bindAccount, boundAccount, chatSession, generatedCacheKey, generatedConversationId, unbindAccount, type ChatSession } from "./chatRouting"
 import {
   chatIO, ChatTransportError, ChatUpstreamError, ClientClosedError,
-  canSwitchAfterRejection, parseRetryAfterMs, sleepWithSignal,
+  canSwitchAfterRejection, isTransientPreStreamError, parseRetryAfterMs, sleepWithSignal,
 } from "./chatErrors"
 import { cacheHitTokens, count, creditCount, extractCredits, finalizeUsage, mergeUsage, type Usage } from "./usage"
 export { ChatUpstreamError } from "./chatErrors"
 
 export type ChatRequest = { model: string; messages: unknown[]; stream?: boolean; [key: string]: unknown }
 type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } }
-type StreamSink = (event: Record<string, unknown>) => Promise<void>
+export type StreamSink = (event: Record<string, unknown>) => Promise<void>
+export type StreamBatchSink = (events: readonly Record<string, unknown>[]) => Promise<void>
 
 function modelLimit(detail: string): { until: number; reason: string; estimated: boolean } | null {
   const code = detail.match(/"code"\s*:\s*"?(6004|14003|6000)"?/i)?.[1]
@@ -62,7 +63,7 @@ function effectiveUsage(state: SSEAggregate): Usage | undefined {
   return state.usage
 }
 
-function addSSEEvent(state: SSEAggregate, event: any): void {
+function addSSEEvent(state: SSEAggregate, event: any, accumulateBody = true): void {
   state.usage = mergeUsage(state.usage, event.usage)
   const credits = extractCredits(event.usage, event)
   if (credits !== undefined) state.credits = credits
@@ -86,6 +87,7 @@ function addSSEEvent(state: SSEAggregate, event: any): void {
     state.finishReason = choice.finish_reason
     state.sawFinish = true
   }
+  if (!accumulateBody) return
   const delta = choice.delta || choice.message
   if (!delta) return
   if (typeof delta.content === "string") state.content += delta.content
@@ -100,8 +102,17 @@ function addSSEEvent(state: SSEAggregate, event: any): void {
   }
 }
 
-function aggregateResult(state: SSEAggregate): Record<string, unknown> {
+function aggregateResult(state: SSEAggregate, includeChoices = true): Record<string, unknown> {
   if (!state.sawChoice || !state.sawDone && !state.sawFinish) throw new ChatUpstreamError("上游响应不完整")
+  const usage = effectiveUsage(state)
+  if (!includeChoices) {
+    const summary: Record<string, unknown> = {
+      id: state.id || `chatcmpl-${Date.now()}`, object: "chat.completion", created: state.created, model: state.model,
+      choices: [],
+    }
+    if (usage) summary.usage = finalizeUsage(usage)
+    return summary
+  }
   const message: Record<string, unknown> = { role: "assistant", content: state.content }
   if (state.reasoning) message.reasoning_content = state.reasoning
   if (state.tools.size) {
@@ -112,7 +123,6 @@ function aggregateResult(state: SSEAggregate): Record<string, unknown> {
     id: state.id || `chatcmpl-${Date.now()}`, object: "chat.completion", created: state.created, model: state.model,
     choices: [{ index: 0, message, finish_reason: state.finishReason }],
   }
-  const usage = effectiveUsage(state)
   if (usage) result.usage = finalizeUsage(usage)
   return result
 }
@@ -614,11 +624,30 @@ async function requestChat(uid: string, request: ChatRequest, bareModel: string,
     body.prompt_cache_key = await generatedCacheKey(uid, session.cacheSource)
   const outgoing = prepareReasoning(body)
   const requestBody = JSON.stringify(outgoing)
-  const send = async () => chatIO("connect", signal, () => {
+  const WORKBUDDY_HEADERS_TIMEOUT_MS = 90_000
+  const send = async () => chatIO("connect", signal, async () => {
     startAttempt(account)
     const url = `${accountBase(account)}/v2/chat/completions`
-    return fetch(url, { method: "POST", timeout: 600, signal, handleRedirect: async () => null,
+    let timedOut = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const fetchPromise = fetch(url, { method: "POST", timeout: 600, signal, handleRedirect: async () => null,
       headers: chatHeaders(account, conversationId, agentType), body: requestBody })
+    try {
+      return await Promise.race([
+        fetchPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            const err = new Error("Request timed out")
+            err.name = "TimeoutError"
+            reject(err)
+          }, WORKBUDDY_HEADERS_TIMEOUT_MS)
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      if (timedOut) fetchPromise.catch(() => {})
+    }
   })
   let response = await send()
   if (response.status === 401 && !!account.refreshToken) {
@@ -721,11 +750,20 @@ function recordAttempt(started: { at: number; model: string; accountUid: string 
 
 const ADAPTIVE_429_COOLDOWNS_MS = [12_000, 25_000, 45_000, 60_000]
 const MAX_429_RETRIES = 2
+const MAX_TRANSIENT_RETRIES = 1
 const SAME_ACCOUNT_429_BACKOFF_MS = [1_500, 3_500]
 const MAX_BRIEF_COOLDOWN_WAIT_MS = 15_000
+const STREAM_READ_IDLE_TIMEOUT_MS = 120_000
 
 function retryAfterError(uid: string, bareModel: string, error: unknown, canSwitchAccount: boolean): boolean {
-  if (!(error instanceof ChatUpstreamError) || error instanceof ChatTransportError) return false
+  if (!(error instanceof ChatUpstreamError)) return false
+  if (error instanceof ChatTransportError) {
+    if ((error.phase === "credential" || error.phase === "connect") && error.reason !== "被中止") {
+      if (canSwitchAccount) setCooldown(uid, Date.now() + 12_000)
+      return canSwitchAccount
+    }
+    return false
+  }
   const status = error.status ?? 200
   if (status === 401 && error.initialRejection) {
     if (canSwitchAccount) setCooldown(uid, Date.now() + 60_000)
@@ -747,14 +785,14 @@ function retryAfterError(uid: string, bareModel: string, error: unknown, canSwit
     const cooldownMs = error.retryAfterMs ? Math.min(60_000, Math.max(1_000, error.retryAfterMs)) : fallback
     setCooldown(uid, Date.now() + cooldownMs)
   } else if (status >= 500 && canSwitchAccount) {
-    setCooldown(uid, Date.now() + 30_000)
+    setCooldown(uid, Date.now() + 20_000)
   }
   return canSwitchAfterRejection(error, !!lock || credit)
 }
 
 type ObserveUsage = (usage: Usage | undefined, finishedAt?: number) => void
 const requestedChoices = (request: ChatRequest) => typeof request.n === "number" && Number.isSafeInteger(request.n) && request.n > 0 ? request.n : 1
-type ChatOptions = { onlyUid?: string; agentType?: "main" | "auxiliary"; signal?: AbortSignal; stream?: StreamSink }
+type ChatOptions = { onlyUid?: string; agentType?: "main" | "auxiliary"; signal?: AbortSignal; streamBatch?: StreamBatchSink }
 
 async function runChat(request: ChatRequest, options: ChatOptions): Promise<Record<string, unknown>> {
   const bareModel = validateChat(request)
@@ -786,13 +824,14 @@ async function runChat(request: ChatRequest, options: ChatOptions): Promise<Reco
   let lastError: Error | null = null
   for (let index = 0; index < uids.length; index++) {
     const uid = uids[index]
-    if (options.stream && options.signal?.aborted) throw new Error("客户端连接已关闭")
+    if (options.streamBatch && options.signal?.aborted) throw new Error("客户端连接已关闭")
     if (!options.onlyUid && accountRotationEnabled() && uid !== preferredUid) {
       if (lastPicked.size >= MAX_LAST_PICKED && !lastPicked.has(request.model)) lastPicked.delete(lastPicked.keys().next().value!)
       lastPicked.set(request.model, uid)
     }
     const canSwitchAccount = !options.onlyUid && accountRotationEnabled() && index < uids.length - 1
     let sameRetry = 0
+    let transientRetry = 0
     while (true) {
       const transport = upstreamAttempt(options.signal)
       const attempt = trackAttempt(upstreamModel, requestId, requestAt)
@@ -803,18 +842,25 @@ async function runChat(request: ChatRequest, options: ChatOptions): Promise<Reco
         const response = await requestChat(uid, request, upstreamModel, session, options.agentType ?? "main", attempt.start, transport.signal, () => {
           if (routeKey && !options.onlyUid && accountRotationEnabled()) bindAccount(routeKey, uid)
         })
-        result = await forwardEvents(response, upstreamModel, options.stream, transport.signal, choiceCount, attempt.observe)
+        result = await forwardEvents(response, upstreamModel, options.streamBatch, transport.signal, choiceCount, attempt.observe)
         return result
       } catch (error) {
         attempt.reject(error)
         const isTransient429 = error instanceof ChatUpstreamError && !(error instanceof ChatTransportError)
           && error.initialRejection && error.status === 429
           && (!error.retryAfterMs || error.retryAfterMs <= 10_000)
+        const isPreWriteDrop = error instanceof ChatTransportError && error.beforeWrite && error.reason !== "被中止"
+        const canRetryTransientHere = !options.signal?.aborted && transientRetry < MAX_TRANSIENT_RETRIES
+          && (isPreWriteDrop || (!canSwitchAccount && isTransientPreStreamError(error)))
         if (isTransient429 && !canSwitchAccount && sameRetry < MAX_429_RETRIES && !options.signal?.aborted) {
           retrySameAccount = true
           const baseDelay = error.retryAfterMs ? Math.min(error.retryAfterMs, 8_000) : SAME_ACCOUNT_429_BACKOFF_MS[sameRetry]
           retryDelayMs = baseDelay + Math.floor(Math.random() * 400)
           sameRetry++
+        } else if (canRetryTransientHere) {
+          retrySameAccount = true
+          retryDelayMs = (isPreWriteDrop ? 320 : 600) + Math.floor(Math.random() * 320)
+          transientRetry++
         } else {
           const retryable = retryAfterError(uid, upstreamModel, error, canSwitchAccount)
           if (retryable && routeKey) unbindAccount(routeKey, uid)
@@ -845,16 +891,18 @@ export function completeChat(request: ChatRequest, onlyUid?: string, agentType: 
 async function forwardEvents(
   response: Pick<Response, "dataStream"> & { headers?: { get(name: string): string | null } },
   bareModel: string,
-  onEvent: StreamSink | undefined,
+  onEvents: StreamBatchSink | undefined,
   signal: AbortSignal,
   choiceCount: number,
   observe?: ObserveUsage,
 ): Promise<Record<string, unknown>> {
   const reader = response.dataStream.getReader()
   const decoder = new StringDecoder("utf8")
+  const isStreaming = onEvents !== undefined
   let pending = "", eventData: string[] = [], done = false, bytesRead = 0, streamingEvents = false
   let rawBody = ""
   let forwardingMs = 0
+  let batch: Record<string, unknown>[] = []
   const aggregate = newAggregate(bareModel)
   const headerCredits = extractCredits(undefined, undefined, response.headers)
   if (headerCredits !== undefined) aggregate.credits = headerCredits
@@ -863,14 +911,22 @@ async function forwardEvents(
   // (and its conversation slot) for the native fetch's 600-second timeout.
   const trailerExpired = Symbol("optional usage trailer expired")
   let trailerDeadline: number | undefined
-  const dispatch = async () => {
+  const flushBatch = async () => {
+    if (!batch.length || !onEvents) return
+    const outgoing = batch
+    batch = []
+    const writingAt = Date.now()
+    await onEvents(outgoing)
+    forwardingMs += Math.max(0, Date.now() - writingAt)
+  }
+  const dispatch = () => {
     if (!eventData.length) return
     const payload = eventData.join("\n").trim()
     eventData = []
     if (payload === "[DONE]") { done = true; aggregate.sawDone = true; observe?.(effectiveUsage(aggregate), Date.now() - forwardingMs); return }
     let event: any
     try { event = JSON.parse(payload) } catch { throw new ChatUpstreamError("上游事件流格式错误") }
-    try { addSSEEvent(aggregate, event) }
+    try { addSSEEvent(aggregate, event, !isStreaming) }
     catch (error) { observe?.(effectiveUsage(aggregate)); throw error }
     for (const choice of Array.isArray(event.choices) ? event.choices : []) {
       const index = choice?.index ?? 0
@@ -881,12 +937,10 @@ async function forwardEvents(
     observe?.(effectiveUsage(aggregate), finishedChoices.size === choiceCount ? Date.now() - forwardingMs : undefined)
     streamingEvents = true
     rawBody = ""
-    if (!onEvent || !Array.isArray(event.choices) || !event.choices.length) return
+    if (!onEvents || !Array.isArray(event.choices) || !event.choices.length) return
     // The gateway emits one consolidated usage chunk, not an interim sample on each delta.
     delete event.usage
-    const writingAt = Date.now()
-    await onEvent(event)
-    forwardingMs += Math.max(0, Date.now() - writingAt)
+    batch.push(event)
   }
   const consume = async (text: string) => {
     pending += text
@@ -896,22 +950,40 @@ async function forwardEvents(
       if (end < 0) break
       const line = pending.slice(start, end > start && pending.charCodeAt(end - 1) === 13 ? end - 1 : end)
       start = end + 1
-      if (!line) await dispatch()
-      else if (line.startsWith("data:")) eventData.push(line.slice(5).trimStart())
+      if (!line) {
+        try { dispatch() }
+        catch (error) {
+          if (start > 0) pending = pending.slice(start)
+          await flushBatch()
+          throw error
+        }
+        if (batch.length >= 32) await flushBatch()
+      } else if (line.startsWith("data:")) eventData.push(line.slice(5).trimStart())
     }
     if (start > 0) pending = pending.slice(start)
+    if (batch.length) await flushBatch()
   }
   type ReadResult = Awaited<ReturnType<typeof reader.read>>
-  let trailerTimer: ReturnType<typeof setTimeout> | undefined
-  const read = () => new Promise<ReadResult>((resolve, reject) => {
+  let readTimer: ReturnType<typeof setTimeout> | undefined
+  const read = () => {
+    const now = Date.now()
     if (trailerDeadline !== undefined) {
-      const remaining = trailerDeadline - Date.now()
-      if (remaining <= 0) { reject(trailerExpired); return }
-      trailerTimer = setTimeout(() => reject(trailerExpired), remaining)
+      const remaining = trailerDeadline - now
+      if (remaining <= 0) return Promise.reject(trailerExpired)
+      return new Promise<ReadResult>((resolve, reject) => {
+        readTimer = setTimeout(() => reject(trailerExpired), remaining)
+        reader.read().then(resolve, reject)
+      })
     }
-    // chatIO races abort without waiting for the native read callback.
-    reader.read().then(resolve, reject)
-  })
+    return new Promise<ReadResult>((resolve, reject) => {
+      readTimer = setTimeout(() => {
+        const err = new Error("Request timed out")
+        err.name = "TimeoutError"
+        reject(err)
+      }, STREAM_READ_IDLE_TIMEOUT_MS)
+      reader.read().then(resolve, reject)
+    })
+  }
   try {
     while (!done) {
       let chunk: ReadResult
@@ -921,7 +993,7 @@ async function forwardEvents(
         // Every choice finished: a stalled/reset optional trailer must not invalidate the answer.
         pending = ""; eventData = []
         break
-      } finally { if (trailerTimer !== undefined) { clearTimeout(trailerTimer); trailerTimer = undefined } }
+      } finally { if (readTimer !== undefined) { clearTimeout(readTimer); readTimer = undefined } }
       if (chunk.done) break
       const value = chunk.value
       if (!value) { throw new ChatUpstreamError("上游响应解码失败") }
@@ -932,17 +1004,17 @@ async function forwardEvents(
       // This runtime's StringDecoder uses Buffer.copy for split UTF-8 sequences.
       const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) as Uint8Array<ArrayBuffer>
       const decoded = decoder.write(buffer)
-      if (!streamingEvents && !onEvent) rawBody += decoded
+      if (!streamingEvents && !onEvents) rawBody += decoded
       await consume(decoded)
     }
     await consume(decoder.end())
     if (pending) await consume("\n")
-    await dispatch()
+    try { dispatch() } finally { await flushBatch() }
     if (!streamingEvents && rawBody && modelLimit(rawBody)) throw new ChatUpstreamError("上游模型限流", rawBody)
     if (!done && finishedChoices.size !== choiceCount) throw new ChatTransportError("read", "连接提前结束")
-    return aggregateResult(aggregate)
+    return aggregateResult(aggregate, !isStreaming)
   } finally {
-    if (trailerTimer !== undefined) clearTimeout(trailerTimer)
+    if (readTimer !== undefined) clearTimeout(readTimer)
     // 不能调 reader.cancel()：它会立刻把流的 errorSignaled 置位，而原生 URLSession 的 completion
     // 回调随后仍会调用 controller.close()，那里抛 "Stream is errored"（任务已完成时原生 cancel
     // 是空操作，所以取消并不能阻止 completion 到达）。中断上游交给 AbortSignal，这里只释放读锁。
@@ -954,9 +1026,18 @@ async function forwardEvents(
 export async function readChatStream(open: () => Promise<Pick<Response, "dataStream">>, bareModel: string,
   onEvent: StreamSink, signal: AbortSignal, choiceCount = 1, observe?: ObserveUsage) {
   if (signal.aborted) throw new ClientClosedError()
-  return forwardEvents(await open(), bareModel, onEvent, signal, choiceCount, observe)
+  return forwardEvents(await open(), bareModel, async events => {
+    for (const event of events) await onEvent(event)
+  }, signal, choiceCount, observe)
+}
+
+export function streamChatBatch(request: ChatRequest, onEvents: StreamBatchSink, signal: AbortSignal): Promise<Record<string, unknown>> {
+  return runChat(request, { streamBatch: onEvents, signal })
 }
 
 export function streamChat(request: ChatRequest, onEvent: StreamSink, signal: AbortSignal): Promise<Record<string, unknown>> {
-  return runChat(request, { stream: onEvent, signal })
+  return runChat(request, {
+    streamBatch: async events => { for (const event of events) await onEvent(event) },
+    signal,
+  })
 }
