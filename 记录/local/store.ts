@@ -1,3 +1,4 @@
+import { formatRate, hasValidOffer, modelPrice, priceLabel, type Offer } from "./modelPricing"
 import { archiveThroughAt, chinaDate, compactUsage, validArchive, type UsageArchive } from "./usageArchive"
 
 export type Site = "cn" | "intl" | "workbuddy" | "raccoon"
@@ -47,7 +48,7 @@ export type RequestRecord = {
 
 export type BalanceSnapshot = { day: string; at: number; credits: number }
 
-export type ModelEntry = { id: string; name: string; realm: ModelRealm; uids: string[] }
+export type ModelEntry = { id: string; name: string; realm: ModelRealm; uids: string[]; offers?: Record<string, Offer> }
 export type ModelLock = { uid: string; model: string; until: number; reason: string; estimated: boolean }
 
 const ACCOUNTS = "wb2api.local.accounts"
@@ -57,6 +58,7 @@ const SECRET = "wb2api.local.account."
 const SERVICE = "wb2api.local.service"
 const CATALOG = "wb2api.local.catalog"
 const CATALOG_ACCOUNTS = "wb2api.local.catalog-accounts"
+const CATALOG_UPDATED_AT = "wb2api.local.catalog-at"
 const HOST = "wb2api.local.host"
 const PORT = "wb2api.local.port"
 const MODEL_LOCKS = "wb2api.local.model-locks"
@@ -865,11 +867,24 @@ export function setFixedAccountUid(uid: string) {
   notifyStore("settings")
 }
 
+function cleanOffers(raw: unknown, allowedUids: Set<string>): Record<string, Offer> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const out: Record<string, Offer> = {}
+  let count = 0
+  for (const [uid, offer] of Object.entries(raw as Record<string, unknown>)) {
+    if (allowedUids.has(uid) && hasValidOffer(offer)) {
+      out[uid] = offer
+      count++
+    }
+  }
+  return count > 0 ? out : undefined
+}
+
 export const catalogAccountKey = (items = accounts()) => JSON.stringify(items.map(item => [item.uid, item.site, item.enterpriseId]).sort((a, b) => a[0].localeCompare(b[0])))
 
 export function modelCatalog(): ModelEntry[] {
   if (catalogCache && Date.now() - catalogCache.cachedAt < STORAGE_CACHE_TTL_MS) {
-    return catalogCache.value.map(item => ({ ...item, uids: [...item.uids] }))
+    return catalogCache.value.map(item => ({ ...item, uids: [...item.uids], ...(item.offers ? { offers: { ...item.offers } } : {}) }))
   }
   const stored = Storage.get<ModelEntry[]>(CATALOG)
   if (!Array.isArray(stored)) {
@@ -877,17 +892,30 @@ export function modelCatalog(): ModelEntry[] {
     return []
   }
   const parsed = stored.filter(item => (item?.realm === "cn" || item?.realm === "global" || item?.realm === "raccoon") && typeof item.id === "string"
-    && !!item.id.trim() && Array.isArray(item.uids)).map(item => ({
-    ...item, name: typeof item.name === "string" && item.name.trim() ? item.name : item.id,
-    uids: item.uids.filter(uid => typeof uid === "string"),
-  }))
+    && !!item.id.trim() && Array.isArray(item.uids)).map(item => {
+    const uids = item.uids.filter(uid => typeof uid === "string")
+    const offers = cleanOffers(item.offers, new Set(uids))
+    return {
+      id: item.id,
+      name: typeof item.name === "string" && item.name.trim() ? item.name : item.id,
+      realm: item.realm,
+      uids,
+      ...(offers ? { offers } : {}),
+    }
+  })
   catalogCache = { cachedAt: Date.now(), value: parsed }
-  return parsed.map(item => ({ ...item, uids: [...item.uids] }))
+  return parsed.map(item => ({ ...item, uids: [...item.uids], ...(item.offers ? { offers: { ...item.offers } } : {}) }))
+}
+
+export function catalogIsCurrent(items = accounts()): boolean {
+  if (!items.length) return false
+  const at = Storage.get<number>(CATALOG_UPDATED_AT) ?? 0
+  return at > 0 && Date.now() - at < 3_600_000 && Storage.get<string>(CATALOG_ACCOUNTS) === catalogAccountKey(items)
 }
 
 export function modelCatalogNeedsRefresh(): boolean {
   const items = accounts()
-  return !!items.length && (!modelCatalog().length || Storage.get<string>(CATALOG_ACCOUNTS) !== catalogAccountKey(items))
+  return !!items.length && (!modelCatalog().length || !catalogIsCurrent(items))
 }
 
 export function modelLocks(): ModelLock[] {
@@ -914,11 +942,22 @@ export function setModelLock(uid: string, model: string, until: number, reason: 
 export function saveModelCatalog(entries: ModelEntry[], source = accounts()) {
   const clean = [...new Map(entries
     .filter(item => typeof item?.id === "string" && (item.realm === "raccoon" ? /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/ : /^[A-Za-z0-9._-]+$/).test(item.id) && (item.realm === "cn" || item.realm === "global" || item.realm === "raccoon") && Array.isArray(item.uids))
-    .map(item => [`${item.realm}:${item.id}`, { id: item.id, name: String(item.name || item.id), realm: item.realm, uids: [...new Set(item.uids)] }]))
+    .map(item => {
+      const uids = [...new Set(item.uids)]
+      const offers = cleanOffers(item.offers, new Set(uids))
+      return [`${item.realm}:${item.id}`, {
+        id: item.id,
+        name: String(item.name || item.id),
+        realm: item.realm,
+        uids,
+        ...(offers ? { offers } : {}),
+      }] as const
+    }))
     .values()]
   if (!clean.length) throw new Error("上游未返回有效模型")
   if (!Storage.set(CATALOG, clean)) throw new Error("模型目录保存失败")
   if (!Storage.set(CATALOG_ACCOUNTS, catalogAccountKey(source))) throw new Error("模型目录来源保存失败")
+  if (source.length) Storage.set(CATALOG_UPDATED_AT, Date.now())
   notifyStore("catalog")
 }
 
@@ -926,6 +965,28 @@ export function modelIds(onlyUid?: string): string[] {
   const catalog = modelCatalog()
   const active = new Set(accounts().filter(item => item.enabled !== false && (onlyUid === undefined || item.uid === onlyUid)).map(item => `${item.uid}:${item.site === "raccoon" ? "raccoon" : item.site === "cn" ? "cn" : "global"}`))
   return catalog.filter(item => item.uids.some(uid => active.has(`${uid}:${item.realm}`))).map(item => item.realm === "raccoon" ? `sn:${item.id.replace(/^sn-/i, "")}` : `${item.realm}:${item.id}`)
+}
+
+export function apiModels(onlyUid?: string, now = Date.now()) {
+  const allAccounts = accounts()
+  const current = catalogIsCurrent(allAccounts)
+  const catalog = modelCatalog()
+  const active = new Set(allAccounts.filter(item => item.enabled !== false && (onlyUid === undefined || item.uid === onlyUid))
+    .map(item => `${item.uid}:${item.site === "raccoon" ? "raccoon" : item.site === "cn" ? "cn" : "global"}`))
+  return catalog.flatMap(entry => {
+    const uids = entry.uids.filter(uid => active.has(`${uid}:${entry.realm}`))
+    if (!uids.length) return []
+    const id = entry.realm === "raccoon" ? `sn:${entry.id.replace(/^sn-/i, "")}` : `${entry.realm}:${entry.id}`
+    const ownedBy = entry.realm === "raccoon" ? "Codebuddy" : entry.realm === "cn" ? "Workbuddy" : "Workbuddy AI"
+    const price = current ? modelPrice(entry.offers, uids, now) : undefined
+    return [{
+      id,
+      object: "model",
+      owned_by: ownedBy,
+      name: price ? `${entry.name} · ${priceLabel(price)}` : entry.name,
+      ...(price ? { rate: `x${formatRate(price.rate)}` } : {}),
+    }]
+  })
 }
 
 export function listenPort(): number {
