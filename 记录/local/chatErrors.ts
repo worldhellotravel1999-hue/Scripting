@@ -24,11 +24,26 @@ export function parseRetryAfterMs(header: string | null | undefined): number | u
   return undefined
 }
 
-// An SSE error or a 5xx can occur after generation began, so neither authorizes a replay.
+// Initial HTTP rejections (before any SSE frame is emitted) and pre-stream gateway/connect
+// failures can safely fail over to another healthy account in rotation mode.
 export function canSwitchAfterRejection(error: ChatUpstreamError, explicitQuotaOrModelLimit: boolean): boolean {
+  if (error instanceof ChatTransportError) {
+    return (error.phase === "credential" || error.phase === "connect") && error.reason !== "被中止"
+  }
   const status = error.status ?? 0
-  return error.initialRejection && (status === 429 || status === 402 ||
+  return error.initialRejection && (status === 429 || status === 402 || status >= 500 ||
     (status === 400 || status === 403) && explicitQuotaOrModelLimit)
+}
+
+export function isTransientPreStreamError(error: unknown): boolean {
+  if (error instanceof ChatTransportError) {
+    return (error.phase === "credential" || error.phase === "connect") && (error.reason === "网络连接中断" || error.reason === "超时")
+  }
+  if (error instanceof ChatUpstreamError && error.initialRejection) {
+    const s = error.status ?? 0
+    return s === 502 || s === 503 || s === 504 || s === 520 || s === 524
+  }
+  return false
 }
 
 export class ClientClosedError extends Error {
@@ -50,9 +65,9 @@ function transportReason(error: unknown): TransportReason | undefined {
 }
 
 export class ChatTransportError extends ChatUpstreamError {
-  constructor(readonly phase: Phase, readonly reason: TransportReason, status?: number) {
+  constructor(readonly phase: Phase, readonly reason: TransportReason, status?: number, readonly beforeWrite = false) {
     const stage = phase === "credential" ? "检查账号凭据" : phase === "connect" ? "等待上游响应头" : status ? `读取上游 HTTP ${status} 错误响应` : "读取上游回复"
-    super(`${stage}时${reason}。`, undefined, status)
+    super(`${stage}时${reason}。`, undefined, status, phase !== "read")
     this.name = "ChatTransportError"
   }
 
@@ -67,7 +82,7 @@ type Cancellation = {
   removeEventListener?(type: "abort", listener: () => void): void
 }
 
-/** Abort-aware sleep used for transient 429 backoff and per-account pacing. */
+/** Abort-aware sleep used for transient 429/5xx backoff and per-account pacing. */
 export function sleepWithSignal(ms: number, signal?: Cancellation): Promise<void> {
   if (ms <= 0) return signal?.aborted ? Promise.reject(new ClientClosedError()) : Promise.resolve()
   if (signal?.aborted) return Promise.reject(new ClientClosedError())
@@ -91,10 +106,10 @@ export async function chatIO<T>(phase: Phase, signal: Cancellation | undefined, 
   if (signal?.aborted) throw new ClientClosedError()
   let onAbort: (() => void) | undefined
   try {
-    const result = await new Promise<T>((resolve, reject) => {
+    const result = !signal?.addEventListener ? await action() : await new Promise<T>((resolve, reject) => {
       onAbort = () => reject(new ClientClosedError())
-      signal?.addEventListener?.("abort", onAbort)
-      if (signal?.aborted) { onAbort(); return }
+      signal.addEventListener!("abort", onAbort)
+      if (signal.aborted) { onAbort(); return }
       // Both handlers remain attached if abort wins, so a late native rejection is consumed.
       try { action().then(resolve, reject) } catch (error) { reject(error) }
     })
@@ -102,8 +117,9 @@ export async function chatIO<T>(phase: Phase, signal: Cancellation | undefined, 
     return result
   } catch (error) {
     if (signal?.aborted) throw new ClientClosedError()
+    const beforeWrite = !!(error && typeof error === "object" && (error as { beforeWrite?: boolean }).beforeWrite)
     const reason = transportReason(error)
-    if (reason) throw new ChatTransportError(phase, reason, status)
+    if (reason) throw new ChatTransportError(phase, reason, status, beforeWrite)
     throw error
   } finally {
     if (onAbort) signal?.removeEventListener?.("abort", onAbort)
