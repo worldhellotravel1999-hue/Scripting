@@ -1,3 +1,4 @@
+import type { Offer } from "../local/modelPricing"
 import type { Account, ModelEntry, RequestRecord } from "../local/store"
 import type { CheckinCalendarData } from "../local/upstream"
 import { chinaDate, dayMillis } from "../local/usageArchive"
@@ -37,10 +38,10 @@ export function demoReport(now: number): DemoReport {
 
   const catalog: ModelEntry[] = []
   const entries: RequestRecord[] = []
-  function addModel(id: string, name: string, owner: Account, counts: number[], cost: number) {
+  function addModel(id: string, name: string, owner: Account, counts: number[], cost: number, offer?: Offer) {
     const realm = owner.site === "raccoon" ? "raccoon" : owner.site === "cn" ? "cn" : "global"
     const model = realm === "raccoon" ? `sn:${id.replace(/^sn-/i, "")}` : `${realm}:${id}`
-    catalog.push({ id, name, realm, uids: [owner.uid] })
+    catalog.push({ id, name, realm, uids: [owner.uid], ...(offer ? { offers: { [owner.uid]: offer } } : {}) })
     counts.forEach((count, offset) => {
       for (let i = 0; i < count; i++) entries.push({
         at: now - (counts.length - 1 - offset) * dayMillis, model, accountUid: owner.uid,
@@ -50,12 +51,18 @@ export function demoReport(now: number): DemoReport {
     })
   }
   const [a, b, c, d, e] = items
-  addModel("glm-5.2", "GLM-5.2", a, [1, 4, 1, 3, 6, 4, 7], 0.18)
-  addModel("qwen3-max", "Qwen3 Max", a, [0, 2, 1, 0, 2, 1, 2], 0.26)
-  addModel("deepseek-v4.1", "DeepSeek V4.1", b, [0, 1, 0, 5, 2, 4, 3], 0.76)
-  addModel("doubao-pro", "Doubao Pro", b, [1, 0, 2, 0, 1, 0, 1], 0.14)
-  addModel("kimi-k3", "Kimi K3", c, [2, 1, 0, 1, 0, 2, 2], 0.45)
-  addModel("gemini-2.5-pro", "Gemini 2.5 Pro", c, [0, 1, 0, 2, 0, 1, 1], 0.54)
+  addModel("glm-5.2", "GLM-5.2", a, [1, 4, 1, 3, 6, 4, 7], 0.18, {
+    base: 1,
+    promotions: [{ priority: 10, rate: 0, label: "限时免费体验", until: now + 7 * dayMillis, note: "活动期间不消耗账户积分" }],
+  })
+  addModel("qwen3-max", "Qwen3 Max", a, [0, 2, 1, 0, 2, 1, 2], 0.26, { base: 0.5 })
+  addModel("deepseek-v4.1", "DeepSeek V4.1", b, [0, 1, 0, 5, 2, 4, 3], 0.76, { base: 1 })
+  addModel("doubao-pro", "Doubao Pro", b, [1, 0, 2, 0, 1, 0, 1], 0.14, { base: 0 })
+  addModel("kimi-k3", "Kimi K3", c, [2, 1, 0, 1, 0, 2, 2], 0.45, {
+    base: 1.5,
+    promotions: [{ priority: 5, rate: 0, label: "国际站限时免费", until: now + 5 * dayMillis }],
+  })
+  addModel("gemini-2.5-pro", "Gemini 2.5 Pro", c, [0, 1, 0, 2, 0, 1, 1], 0.54, { base: 2 })
   addModel("qwen3-coder", "Qwen3 Coder", d, [2, 3, 1, 2, 4, 2, 5], 0.32)
   addModel("deepseek-v3", "DeepSeek V3", d, [0, 2, 1, 0, 2, 0, 1], 0.22)
   addModel("glm-4.6", "GLM-4.6", e, [1, 0, 1, 0, 1, 3, 2], 0.21)
