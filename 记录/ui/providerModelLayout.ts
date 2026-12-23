@@ -1,19 +1,21 @@
+import { resolveChartModelPrice, type Offer, type Price } from "../local/modelPricing"
 import type { Account, ModelEntry, ModelRealm } from "../local/store"
 import { identifyModelBrand } from "./brands"
 import { calendarMonth } from "./calendarLayout"
 
 export type ModelProvider = "workbuddy" | "raccoon"
+export type ModelFilterMode = "freeFirst" | "all" | "rateAsc" | "freeOnly"
 export type ProviderRoute = { key: string; realm: ModelRealm; uids: string[] }
-export type ProviderModel = ModelEntry & { key: string; routes: ProviderRoute[] }
+export type ProviderModel = ModelEntry & { key: string; routes: ProviderRoute[]; price?: Price }
 export const providerTreeColumns = 2
-export const providerTreeRowHeight = 32
+export const providerTreeRowHeight = 33
 export const providerTreeColumnGap = 8
 export const providerTreeLead = 8
 
 // Both model and account views share this height with comfortable vertical room.
 export function providerViewportHeight(day: string): number {
   const { weeks } = calendarMonth(day)
-  return Math.max(198, 1 + providerTreeLead + (weeks + 1) * providerTreeRowHeight)
+  return Math.max(204, 1 + providerTreeLead + (weeks + 1) * providerTreeRowHeight)
 }
 
 // Reuse existing brand recognition; the four colors are existing theme colors,
@@ -36,8 +38,15 @@ export function eligibleProviderAccounts(items: Account[], current: Account[]): 
   return current.filter(item => requested.get(item.uid) === accountModelRealm(item.site))
 }
 
-/** One visual node per exact real ID inside a provider; all actual routes stay distinct. */
-export function providerModelEntries(provider: ModelProvider, catalog: ModelEntry[], items: Account[], uid?: string): ProviderModel[] {
+/** One visual node per exact real ID inside a provider; all actual routes and per-account offers stay distinct. */
+export function providerModelEntries(
+  provider: ModelProvider,
+  catalog: ModelEntry[],
+  items: Account[],
+  uid?: string,
+  now = Date.now(),
+  preferredUid?: string,
+): ProviderModel[] {
   const realms: ModelRealm[] = provider === "raccoon" ? ["raccoon"] : ["cn", "global"]
   const owners = new Set(items.filter(item => /^[\w-]{1,64}$/.test(item.uid) &&
     (uid === undefined || uid === item.uid) && realms.includes(accountModelRealm(item.site)!))
@@ -49,23 +58,77 @@ export function providerModelEntries(provider: ModelProvider, catalog: ModelEntr
       !Array.isArray(entry.uids)) continue
     const uids = [...new Set(entry.uids.filter(id => typeof id === "string" && owners.has(`${entry.realm}:${id}`)))]
     if (!uids.length) continue
+    let entryOffers: Record<string, Offer> | undefined
+    if (entry.offers) {
+      for (const id of uids) {
+        const offer = entry.offers[id]
+        if (offer) {
+          entryOffers ??= {}
+          entryOffers[id] = offer
+        }
+      }
+    }
     const key = entry.realm === "raccoon" ? `sn:${entry.id.replace(/^sn-/i, "")}` : `${entry.realm}:${entry.id}`
     const previous = result.get(entry.id)
     if (previous) {
       const route = previous.routes.find(route => route.key === key)
       if (route) route.uids = [...new Set([...route.uids, ...uids])]
       else previous.routes.push({ key, realm: entry.realm, uids })
+      if (entryOffers) previous.offers = { ...previous.offers, ...entryOffers }
       // The canonical display identity is deterministic even when catalog order changes.
       previous.routes.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
       const primary = previous.routes[0]
       previous.key = primary.key; previous.realm = primary.realm; previous.uids = primary.uids
       continue
     }
-    result.set(entry.id, { id: entry.id, realm: entry.realm,
+    result.set(entry.id, {
+      id: entry.id,
+      realm: entry.realm,
       name: typeof entry.name === "string" && entry.name.trim() ? entry.name : entry.id,
-      uids, key, routes: [{ key, realm: entry.realm, uids }] })
+      uids,
+      key,
+      routes: [{ key, realm: entry.realm, uids }],
+      ...(entryOffers ? { offers: entryOffers } : {}),
+    })
   }
-  return [...result.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  const list = [...result.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  for (const model of list) {
+    const allUids = [...new Set(model.routes.flatMap(route => route.uids))]
+    const price = resolveChartModelPrice(model.offers, allUids, now, preferredUid)
+    if (price) model.price = price
+  }
+  return list
+}
+
+export function filterAndSortProviderModels(models: ProviderModel[], mode: ModelFilterMode): ProviderModel[] {
+  const compareId = (a: ProviderModel, b: ProviderModel) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  if (mode === "all") return models
+  const filtered = mode === "freeOnly"
+    ? models.filter(item => item.price !== undefined && (item.price.limited || item.price.rate === 0))
+    : [...models]
+  return filtered.sort((a, b) => {
+    const pa = a.price, pb = b.price
+    const freeA = pa !== undefined && (pa.limited || pa.rate === 0)
+    const freeB = pb !== undefined && (pb.limited || pb.rate === 0)
+    if (mode === "freeFirst" || mode === "freeOnly") {
+      if (freeA !== freeB) return freeA ? -1 : 1
+      if (freeA && freeB && Boolean(pa?.limited) !== Boolean(pb?.limited)) {
+        return pa?.limited ? -1 : 1
+      }
+      if (mode === "freeFirst" && !freeA && !freeB) {
+        const ra = pa?.rate ?? Number.POSITIVE_INFINITY
+        const rb = pb?.rate ?? Number.POSITIVE_INFINITY
+        if (ra !== rb) return ra - rb
+      }
+      return compareId(a, b)
+    }
+    // rateAsc
+    const ra = pa?.rate ?? Number.POSITIVE_INFINITY
+    const rb = pb?.rate ?? Number.POSITIVE_INFINITY
+    if (ra !== rb) return ra - rb
+    if (Boolean(pa?.limited) !== Boolean(pb?.limited)) return pa?.limited ? -1 : 1
+    return compareId(a, b)
+  })
 }
 
 // Pure identity partition only. Native stacks own every node's placement;
