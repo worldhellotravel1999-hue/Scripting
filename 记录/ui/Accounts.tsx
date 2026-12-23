@@ -231,9 +231,9 @@ function AccountInfo({ item, page, busy, usage }: { item: Account; page: Account
   </VStack>
 }
 
-export function AccountsPanel({ selected, demo, revision, onChanged, refreshing, authorize, usage, back }: {
+export function AccountsPanel({ selected, demo, revision, onChanged, refreshing, authorize, usage, back, closing = false }: {
   selected: Account; demo: boolean; revision: number; onChanged: () => void; refreshing: boolean
-  authorize: () => void; usage?: AccountUsage; back: () => void
+  authorize: () => void; usage?: AccountUsage; back: () => void; closing?: boolean
 }) {
   const provider = accountProvider(selected)
   const [feedback, setFeedback] = useState("")
@@ -277,13 +277,13 @@ export function AccountsPanel({ selected, demo, revision, onChanged, refreshing,
     } catch (error) { if (mounted.current) failed(error) }
     finally { deleting.current = false }
   }
-  const goBack: GraphChoice = { icon: "back", title: "返回", variant: "ghost", label: "返回账户列表", action: () => switchAccountRow(back) }
-  if (feedback) return <AccountGraphCard provider={provider} notice={{ error: feedback }} choices={[goBack]} />
+  const goBack: GraphChoice = { icon: "back", title: "返回", variant: "ghost", retract: true, label: "返回账户列表", action: () => switchAccountRow(back) }
+  if (feedback) return <AccountGraphCard provider={provider} closing={closing} notice={{ error: feedback }} choices={[goBack]} />
   if (activeRemoval) return <AccountConfirmation provider={provider} decision={activeRemoval} kind="remove" removeUid={selectedUid} />
   const show = (next: AccountPage) => () => switchAccountRow(() => setPage(next))
-  return <AccountGraphCard key={page} provider={provider}
+  return <AccountGraphCard key={page} provider={provider} closing={closing}
     header={<AccountInfo item={selected} page={page} busy={refreshing} usage={usage} />}
-    choices={page !== "manage" ? [{ icon: "back", title: "返回", variant: "ghost", label: "返回账号管理", action: show("manage") }] : [
+    choices={page !== "manage" ? [{ icon: "back", title: "返回", variant: "ghost", retract: true, label: "返回账号管理", action: show("manage") }] : [
       { icon: "credits", title: "查看剩余积分", disclosure: true, action: show("credits") },
       { icon: "account", title: "账号详情", disclosure: true, detail: "查看账号资料与近 7 天调用记录", action: show("details") },
       ...(!demo ? [
