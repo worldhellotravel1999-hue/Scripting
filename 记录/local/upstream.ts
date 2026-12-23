@@ -304,7 +304,7 @@ function parseImportedCredential(raw: string, site: Site): Credential {
   if (site === "raccoon") throw new Error("Codebuddy请使用独立官网网页登录，不能导入 WorkBuddy 凭据")
   let source: any
   try { source = JSON.parse(raw) } catch { throw new Error("所选钥匙串内容不是有效的凭据 JSON") }
-  if (!source || typeof source !== "object" || Array.isArray(source)) throw new Error("所选记录不是账号凭据")
+  if (!source || typeof source !== "object" || Array.isArray(source)) throw new Error("所选钥匙串内容不是账号凭据")
   if (source.provider && source.provider !== "workBuddy") throw new Error("所选记录不是 WorkBuddy 凭据")
   const auth = source.auth && typeof source.auth === "object" ? source.auth : source
   const account = source.account && typeof source.account === "object" ? source.account : source
