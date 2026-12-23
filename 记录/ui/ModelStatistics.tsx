@@ -37,9 +37,9 @@ function SwipeIndicator({ showProgress }: { showProgress: MutableRefObject<((pro
   </VStack>
 }
 
-export function ModelStatistics({ items, actions, demoCatalog, account, flow, flowLabel, visible = true }: {
+export function ModelStatistics({ items, actions, demoCatalog, account, flow, flowClosing = false, flowLabel, visible = true }: {
   items: Account[]; actions: ModelActions; demoCatalog?: ModelEntry[]; account: AccountChartControls
-  flow?: VirtualNode; flowLabel?: string; visible?: boolean
+  flow?: VirtualNode; flowClosing?: boolean; flowLabel?: string; visible?: boolean
 }) {
   const [selected, setSelected] = useState<ModelProvider | null>(null)
   const showProgress = useRef<((progress: number) => void) | null>(null)
@@ -74,7 +74,7 @@ export function ModelStatistics({ items, actions, demoCatalog, account, flow, fl
       stroke={{ shapeStyle: palette.glassRim, strokeStyle: { lineWidth: 0.7 } }}
       allowsHitTesting={false} accessibilityHidden />}>
     <ProviderModels key={provider} provider={provider} items={items} demoCatalog={demoCatalog} actions={actions}
-      account={accountControls} flow={flow} flowLabel={flowLabel} swipeGesture={swipe} visible={visible} />
+      account={accountControls} flow={flow} flowClosing={flowClosing} flowLabel={flowLabel} swipeGesture={swipe} visible={visible} />
     {!!items.length && !flow && <SwipeIndicator showProgress={showProgress} />}
   </VStack>
 }

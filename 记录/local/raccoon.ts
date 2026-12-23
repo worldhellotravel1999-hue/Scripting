@@ -2,6 +2,7 @@ import { AbortController, fetch, type AbortSignal, type Response } from "scripti
 import { createConnection, type Socket } from "node:net"
 import { connect as tlsConnect } from "node:tls"
 import { StringDecoder } from "node:string_decoder"
+import { catalogOffer, type Offer } from "./modelPricing"
 import { accountCredentialVersion, accounts, credential, saveCredentialIfCurrent, todayInChina, updateAccount, type Credential } from "./store"
 
 export const RACCOON_ROOT = "https://xiaohuanxiong.com"
@@ -556,10 +557,10 @@ function parsePositiveInt(value: unknown): number | undefined {
   return Number.isFinite(num) && Math.trunc(num) > 0 ? Math.trunc(num) : undefined
 }
 
-export async function raccoonModels(account: Credential): Promise<Array<{ id: string; name: string }>> {
+export async function raccoonModels(account: Credential): Promise<Array<{ id: string; name: string; offer?: Offer }>> {
   const data = await request("/api/web/llm/v2/model_catalog", { token: account.accessToken })
   if (!Array.isArray(data.categories)) throw new Error("Codebuddy模型目录格式异常")
-  const models = new Map<string, { id: string; name: string }>()
+  const models = new Map<string, { id: string; name: string; offer?: Offer }>()
   for (const category of data.categories) for (const item of Array.isArray(category?.models) ? category.models : []) {
     const id = typeof item?.name === "string" && item.name.trim() ? item.name.trim() : typeof item?.model_name === "string" ? item.model_name.trim() : ""
     if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(id) || item.disabled === true || item.visible === false || models.has(id)) continue
@@ -581,7 +582,14 @@ export async function raccoonModels(account: Credential): Promise<Array<{ id: st
     }
     modelSpecs.set(id, { maxTokens, ...(thinking ? { thinking } : {}) })
     const name = [item.displayName, item.description, item.display_description, id].find(value => typeof value === "string" && value.trim())
-    models.set(id, { id, name: String(name).trim().slice(0, 64) })
+    const rawCredits = item.credits ?? item.rate ?? item.multiplier ?? item.price_rate ?? item.points_rate
+      ?? (item.limited_free === true ? "限时免费" : item.is_free === true || item.free === true ? 0 : undefined)
+    const rawTags = [
+      ...(Array.isArray(item.tags) ? item.tags : []),
+      ...(typeof item.badge === "string" ? [item.badge] : typeof item.badge?.label === "string" ? [item.badge.label] : []),
+    ]
+    const offer = catalogOffer(rawCredits, rawTags)
+    models.set(id, { id, name: String(name).trim().slice(0, 64), ...(offer ? { offer } : {}) })
   }
   if (!models.size) throw new Error("Codebuddy未返回可用模型，请刷新或重新登录")
   return [...models.values()]
@@ -740,6 +748,15 @@ export type RaccoonWireResponse = Pick<Response, "status" | "ok" | "dataStream" 
   headers: { get(name: string): string | null }
 }
 
+const RACCOON_CONNECT_TIMEOUT_MS = 15_000
+const RACCOON_HEADERS_TIMEOUT_MS = 90_000
+const RACCOON_STREAM_IDLE_TIMEOUT_MS = 120_000
+
+function tagPreWrite(error: Error, beforeWrite: boolean): Error {
+  if (beforeWrite) (error as Error & { beforeWrite?: boolean }).beforeWrite = true
+  return error
+}
+
 // Raw HTTP/1.1 over TLS matching official Raccoon Desktop 1.3.3 startHostedModelRelay:
 // sends ONLY content-type, authorization, Host, Connection: close, and Content-Length
 // without URLSession's extra User-Agent / Accept / Accept-Encoding headers that trigger 429 (200109).
@@ -770,10 +787,14 @@ export function raccoonChatPost(url: string, token: string, jsonBody: string, si
         }).then(resolve, reject)
         return
       }
-      reject(error)
+      reject(error instanceof Error ? tagPreWrite(error, true) : error)
       return
     }
 
+    try { socket.setNoDelay(true) } catch { }
+    try { socket.setKeepAlive(true, 15_000) } catch { }
+
+    let requestWritten = false
     let headersResolved = false
     let headerBuf: Buffer = Buffer.alloc(0)
     const queue: Uint8Array<ArrayBuffer>[] = []
@@ -821,13 +842,15 @@ export function raccoonChatPost(url: string, token: string, jsonBody: string, si
     signal?.addEventListener("abort", onAbort)
     if (signal?.aborted) { onAbort(); return }
 
-    try {
-      socket.setTimeout(600_000, () => {
-        const err = new Error("Request timed out")
-        if (!headersResolved) { cleanupAbort(); try { socket.destroy() } catch { }; reject(err) }
-        else failBody(err)
-      })
-    } catch { }
+    const applySocketTimeout = (ms: number) => {
+      try { socket.setTimeout(ms) } catch { }
+    }
+    socket.on("timeout", () => {
+      const err = tagPreWrite(new Error("Request timed out"), !requestWritten)
+      if (!headersResolved) { cleanupAbort(); try { socket.destroy() } catch { }; reject(err) }
+      else failBody(err)
+    })
+    applySocketTimeout(RACCOON_CONNECT_TIMEOUT_MS)
 
     const feedBodyBytes = (bytes: Buffer) => {
       if (streamEnded || streamErr) return
@@ -900,6 +923,7 @@ export function raccoonChatPost(url: string, token: string, jsonBody: string, si
 
     const readyEvent = secure ? "secureConnect" : "connect"
     socket.once(readyEvent, () => {
+      applySocketTimeout(RACCOON_HEADERS_TIMEOUT_MS)
       const head =
         `POST ${path} HTTP/1.1\r\n` +
         `content-type: application/json\r\n` +
@@ -912,11 +936,13 @@ export function raccoonChatPost(url: string, token: string, jsonBody: string, si
         const frame = new Uint8Array(headBytes.length + bodyBytes.length)
         frame.set(headBytes, 0)
         frame.set(bodyBytes, headBytes.length)
+        requestWritten = true
         socket.write(frame)
       } catch (error) {
         cleanupAbort()
         try { socket.destroy() } catch { }
-        reject(error instanceof Error ? error : new Error(String(error)))
+        const wrapped = error instanceof Error ? error : new Error(String(error))
+        reject(tagPreWrite(wrapped, !requestWritten))
       }
     })
 
@@ -965,6 +991,7 @@ export function raccoonChatPost(url: string, token: string, jsonBody: string, si
           if (Number.isFinite(parsedLen) && parsedLen >= 0) contentLength = parsedLen
         }
         headersResolved = true
+        applySocketTimeout(RACCOON_STREAM_IDLE_TIMEOUT_MS)
         const responseObj = buildResponse(status, headerMap)
         if (status === 204 || status === 304 || contentLength === 0) endBody()
         else if (rest.length > 0) feedBodyBytes(rest)
@@ -977,7 +1004,7 @@ export function raccoonChatPost(url: string, token: string, jsonBody: string, si
     const handleClose = () => {
       if (!headersResolved) {
         cleanupAbort()
-        reject(new Error("socket hang up"))
+        reject(tagPreWrite(new Error("socket hang up"), !requestWritten))
         return
       }
       if (streamEnded || streamErr) return
@@ -990,7 +1017,7 @@ export function raccoonChatPost(url: string, token: string, jsonBody: string, si
     socket.once("error", error => {
       if (!headersResolved) {
         cleanupAbort()
-        reject(error)
+        reject(error instanceof Error ? tagPreWrite(error, !requestWritten) : error)
       } else failBody(error)
     })
   })

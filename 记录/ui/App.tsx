@@ -4,6 +4,7 @@ import { ensureModelCatalog } from "../local/gateway"
 import { freshCredential, refreshAccountAvatar } from "../local/upstream"
 import { refreshBalance } from "./balanceRefresh"
 import { DashboardPage } from "./Dashboard"
+import { foregroundInterval } from "./foregroundInterval"
 
 // Reopening the account list should reuse the last balance snapshot; only fetch
 // accounts that have no recent successful read. Pull-to-refresh always forces a read.
@@ -68,7 +69,7 @@ export function App() {
     })
     void refreshBalances()
     refreshModels()
-    const cloudTimer = setInterval(() => {
+    const stopCloudTimer = foregroundInterval(() => {
       if (!credentialSyncEnabled() || lock.current) return
       try {
         const { added, removed, cloudCount } = syncCloudCredentialsTick()
@@ -79,7 +80,7 @@ export function App() {
       } catch (error) { console.warn("iCloud 账号恢复失败", error) }
     }, 90_000)
     const removeResume = Script.onResume(() => { setRevision(value => value + 1); void refreshBalances(); refreshModels() })
-    return () => { active.current = false; stopWatchingAccounts(); clearInterval(cloudTimer); removeResume() }
+    return () => { active.current = false; stopWatchingAccounts(); stopCloudTimer(); removeResume() }
   }, [])
 
   return <NavigationStack>
