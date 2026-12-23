@@ -13,14 +13,38 @@ const utf8Encoder = new TextEncoder()
 const textField = (value: unknown) => typeof value === "string" ? value.trim() : ""
 const objectField = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
 
+const SIGNATURE_CAP = 4096
+const SIGNATURE_HEAD = 2560
+const SIGNATURE_TAIL = 1024
+const digestHexCache = new Map<string, string>()
+const MAX_DIGEST_CACHE = 256
+
+function boundedText(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length <= SIGNATURE_CAP) return trimmed
+  return `${trimmed.slice(0, SIGNATURE_HEAD)}\0${trimmed.length}\0${trimmed.slice(-SIGNATURE_TAIL)}`
+}
+
 function contentSignature(content: unknown): string {
-  if (typeof content === "string") return content
+  if (typeof content === "string") return boundedText(content)
   if (!Array.isArray(content)) return ""
-  return content.map(part => {
+  let head = "", tail = "", totalLen = 0
+  for (const part of content) {
     const value = objectField(part)
     const type = textField(value.type)
-    return !type || type === "text" ? String(value.text ?? "") : `\n[${type}]\n`
-  }).join("").trim()
+    const chunk = !type || type === "text" ? String(value.text ?? "") : `\n[${type}]\n`
+    totalLen += chunk.length
+    if (head.length < SIGNATURE_HEAD) head += chunk.slice(0, SIGNATURE_HEAD - head.length)
+    tail = (tail + chunk).slice(-SIGNATURE_TAIL)
+  }
+  if (totalLen <= SIGNATURE_CAP) {
+    return content.map(part => {
+      const value = objectField(part)
+      const type = textField(value.type)
+      return !type || type === "text" ? String(value.text ?? "") : `\n[${type}]\n`
+    }).join("").trim()
+  }
+  return `${head.trimStart()}\0${totalLen}\0${tail.trimEnd()}`
 }
 
 async function digest(value: string): Promise<Uint8Array> {
@@ -29,6 +53,19 @@ async function digest(value: string): Promise<Uint8Array> {
 
 function hex(bytes: Uint8Array): string {
   return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("")
+}
+
+async function cachedDigestHex16(value: string): Promise<string> {
+  const hit = digestHexCache.get(value)
+  if (hit !== undefined) {
+    digestHexCache.delete(value)
+    digestHexCache.set(value, hit)
+    return hit
+  }
+  const computed = hex((await digest(value)).subarray(0, 16))
+  if (digestHexCache.size >= MAX_DIGEST_CACHE) digestHexCache.delete(digestHexCache.keys().next().value!)
+  digestHexCache.set(value, computed)
+  return computed
 }
 
 function uuid(bytes: Uint8Array): string {
@@ -43,7 +80,7 @@ export async function chatSession(request: ChatInput): Promise<ChatSession> {
   const explicit = declaredId || textField(request.prompt_cache_key)
   const namespace = textField(meta.user_id) || textField(request.user_id)
   if (explicit) {
-    const named = `e:${hex((await digest(`${namespace}\0${explicit}`)).subarray(0, 16))}`
+    const named = `e:${await cachedDigestHex16(`${namespace}\0${boundedText(explicit)}`)}`
     return { routeKey: named, cacheSource: named }
   }
   let system = "", firstUser = ""
@@ -54,7 +91,7 @@ export async function chatSession(request: ChatInput): Promise<ChatSession> {
     if (!firstUser && role === "user") firstUser = contentSignature(message.content)
     if (system && firstUser) break
   }
-  const derived = firstUser ? `d:${hex((await digest(`${system}\0${firstUser}`)).subarray(0, 16))}` : ""
+  const derived = firstUser ? `d:${await cachedDigestHex16(`${system}\0${firstUser}`)}` : ""
   return {
     routeKey: namespace ? "" : derived,
     cacheSource: derived,
