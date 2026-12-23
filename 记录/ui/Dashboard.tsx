@@ -1,16 +1,17 @@
 import {
   HStack, Image, ScrollView, Text, VStack,
-  useEffect, useMemo, useState, type VirtualNode,
+  useEffect, useMemo, useRef, useState, type VirtualNode,
 } from "scripting"
 import { accounts, globalAccountEnabled, modelCatalog, records, subscribeStore, usageArchive, type Account } from "../local/store"
 import { accountFlowNode, AccountsPanel } from "./Accounts"
 import { switchAccountRow } from "./AccountGraph"
-import { AccountFlowTopology, type AccountFlowNode } from "./AccountFlowTree"
+import { AccountFlowTopology, accountFlowCloseDurationMs, accountFlowStepCloseDurationMs, type AccountFlowNode } from "./AccountFlowTree"
 import { AccountMenuRow, accountPlatforms } from "./AccountMenuRow"
 import { accountMatchesProvider, accountProvider, type AccountProvider } from "./accountGraphLayout"
 import { useDemoSession } from "./useDemoSession"
 import type { DemoReport } from "./demoData"
 import { recentAccountUsage, type AccountUsage } from "./accountUsage"
+import { foregroundInterval } from "./foregroundInterval"
 import { RaccoonLoginControls, useRaccoonLogin } from "./RaccoonLogin"
 import { useRaccoonCheckin } from "./RaccoonCheckin"
 import { CheckinCard, useCheckinDisplay, useCheckinOperation } from "./Checkin"
@@ -37,11 +38,11 @@ function useHomeData(revision: number) {
       }, 80)
     }
     const unsubscribe = subscribeStore(update)
-    const clock = setInterval(update, 120_000)
+    const stopClock = foregroundInterval(update, 120_000)
     return () => {
       unsubscribe()
       if (timer !== null) clearTimeout(timer)
-      clearInterval(clock)
+      stopClock()
     }
   }, [])
   return useMemo(readSnapshot, [revision, version])
@@ -107,12 +108,12 @@ type ManagerProps = {
 type AccountPanel = { provider: AccountProvider; uid?: string }
 const accountFlowAnimation = Animation.spring({ duration: 0.3, bounce: 0.08 })
 type FlowProps = ManagerProps & {
-  provider: AccountProvider; initialUid?: string; items: Account[]; demo: boolean
+  provider: AccountProvider; initialUid?: string; items: Account[]; demo: boolean; closing?: boolean
   onLockChange: (locked: boolean) => void; onClose: () => void
 }
 
 // Account login and management grow as one unified topology directly from the center icon.
-function AccountManager({ provider, initialUid, items, demo, onLockChange, revision, usage, busy, defaultEnabled, onChanged, onClose }:
+function AccountManager({ provider, initialUid, items, demo, closing = false, onLockChange, revision, usage, busy, defaultEnabled, onChanged, onClose }:
   FlowProps) {
   const work = useAccountLogin(onChanged), code = useRaccoonLogin(onChanged)
   const [uid, choose] = useState<string | null>(initialUid ?? null)
@@ -127,26 +128,26 @@ function AccountManager({ provider, initialUid, items, demo, onLockChange, revis
   const authorization = rows.length ? `${rows.filter(item => item.enabled !== false).length}/${rows.length} 已授权`
     : `暂无账号 · 默认${defaultEnabled ? "启用" : "停用"}`
   function authorize() {
-    if (!selected || demo || busy || locked || signingIn) return
+    if (!selected || demo || busy || locked || signingIn || closing) return
     if (provider === "workbuddy") work.show({ step: "method", account: selected })
     else code.show(selected)
   }
 
   const page = signingIn ? "sign-in" : selected ? `account-${selected.uid}` : "accounts"
   const accountNodes: AccountFlowNode[] = [
-    ...rows.map(item => accountFlowNode(item, choose, demo, `${provider}-${item.uid}`, locked)),
-    { key: "return-flow", title: "返回模型图", hint: "返回模型图", disabled: locked, action: onClose,
+    ...rows.map(item => accountFlowNode(item, choose, demo, `${provider}-${item.uid}`, locked || closing)),
+    { key: "return-flow", title: "返回模型图", hint: "返回模型图", disabled: locked || closing, action: onClose,
       content: <AccountMenuRow icon="back" title="返回模型图" variant="ghost" /> },
   ]
   return <VStack key={`${provider}-${page}`} spacing={0} frame={{ minWidth: 0, maxWidth: "infinity", alignment: "leading" }}>
     {selected && !signingIn ? <AccountsPanel key={selected.uid} selected={selected} demo={demo} revision={revision} usage={usage}
-      refreshing={busy} onChanged={onChanged} back={() => choose(null)} authorize={authorize} />
-      : demo ? <AccountFlowTopology provider={provider} nodes={accountNodes} />
+      refreshing={busy} onChanged={onChanged} back={() => choose(null)} authorize={authorize} closing={closing} />
+      : demo ? <AccountFlowTopology provider={provider} nodes={accountNodes} closing={closing} />
       : provider === "workbuddy"
         ? <AddAccountControls authorization={authorization} primary={!rows.length} disabled={busy} login={work}
-          graph extraNodes={signingIn ? undefined : accountNodes} />
+          graph extraNodes={signingIn ? undefined : accountNodes} closing={closing} />
         : <RaccoonLoginControls login={code} count={rows.length} disabled={busy}
-          graph extraNodes={signingIn ? undefined : accountNodes} />}
+          graph extraNodes={signingIn ? undefined : accountNodes} closing={closing} />}
   </VStack>
 }
 
@@ -181,25 +182,75 @@ export function AccountCharts({ demoReport, liveItems, modelActions, checkin, co
     if (demoReport && !items.some(row => accountMatchesProvider(row, provider))) return null
     return { provider, uid: initialPanel.uid }
   })
+  const [flowClosing, setFlowClosing] = useState(false)
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (closeTimer.current !== null) clearTimeout(closeTimer.current)
+    }
+  }, [])
+
   const [locked, setLocked] = useState(false)
   const accountCount = (provider: AccountProvider) => items.filter(item => accountMatchesProvider(item, provider)).length
   const isDisabled = (provider: AccountProvider) => locked || (!!demoReport && accountCount(provider) === 0)
-  const close = () => { if (!locked) switchAccountRow(() => setPanel(null), accountFlowAnimation) }
+
+  const clearPendingClose = () => {
+    if (closeTimer.current !== null) {
+      clearTimeout(closeTimer.current)
+      closeTimer.current = null
+    }
+  }
+
+  const close = () => {
+    if (locked || !panel || flowClosing) return
+    clearPendingClose()
+    setFlowClosing(true)
+    closeTimer.current = setTimeout(() => {
+      closeTimer.current = null
+      if (!mounted.current) return
+      switchAccountRow(() => {
+        setFlowClosing(false)
+        setPanel(null)
+      }, accountFlowAnimation)
+    }, accountFlowCloseDurationMs)
+  }
+
   const toggle = (provider: AccountProvider) => {
     if (isDisabled(provider)) return
-    if (panel?.provider === provider) return close()
+    if (panel?.provider === provider && !flowClosing) {
+      close()
+      return
+    }
+    clearPendingClose()
+    if (panel && panel.provider !== provider && !flowClosing) {
+      setFlowClosing(true)
+      closeTimer.current = setTimeout(() => {
+        closeTimer.current = null
+        if (!mounted.current) return
+        switchAccountRow(() => {
+          setFlowClosing(false)
+          setPanel({ provider })
+        }, accountFlowAnimation)
+      }, accountFlowStepCloseDurationMs)
+      return
+    }
+    setFlowClosing(false)
     switchAccountRow(() => setPanel({ provider }), accountFlowAnimation)
   }
+
   const accountControls = { activeProvider: panel?.provider, accountCount, isDisabled, toggleAccount: toggle }
   const flow = panel ? <AccountManager key={`inline-${panel.provider}`} provider={panel.provider} items={items}
-    initialUid={panel.uid} demo={!!demoReport} revision={revision} usage={usage} busy={busy}
+    initialUid={panel.uid} demo={!!demoReport} closing={flowClosing} revision={revision} usage={usage} busy={busy}
     defaultEnabled={defaultEnabled} onChanged={onChanged} onLockChange={setLocked} onClose={close} /> : undefined
   const flowLabel = panel ? `${accountPlatforms[panel.provider].name} 账户` : undefined
   return <Surface radius={layout.reportRadius}>
     <VStack alignment="leading" spacing={layout.reportGap} padding={{ horizontal: layout.gutter, top: 12, bottom: 14 }}
       frame={{ maxWidth: "infinity", alignment: "leading" }}>
       <ModelStatistics items={items} actions={modelActions} demoCatalog={demoReport?.catalog} account={accountControls}
-        flow={flow} flowLabel={flowLabel} visible={visible} />
+        flow={flow} flowClosing={flowClosing} flowLabel={flowLabel} visible={visible} />
       <CheckinCard display={display} demoCalendar={demoReport?.calendar} />
     </VStack>
   </Surface>
