@@ -89,7 +89,6 @@ export function buildOCRBlocks(candidates: OCRCandidate[]): OCRBlock[] {
   return inReadingOrder(blocks).map(block => ({ text: block.text, box: block.box }))
 }
 
-export function buildSourceText(blocks: OCRBlock[]): string { return blocks.map(block => block.text).join("\n") }
 
 /**
  * 把任意来源的 UIImage 物化为「已完整解码、驻留内存」的位图副本。
@@ -228,8 +227,6 @@ function sliceByHeight(image: UIImage, slicePx: number): ScreenSlice[] {
   return slices
 }
 
-export const sliceByHeightForTest = sliceByHeight
-
 /**
  * 把切片内的归一化框映射回整图。**这一步不能省**：
  * Vision 的 boundingBox 是相对传入图片的归一化坐标，切片后每片的 y
@@ -316,6 +313,3 @@ export async function recognizeScreenBlocks(image: UIImage): Promise<OCRBlock[]>
   return blocks
 }
 
-export async function recognizeScreenText(image: UIImage): Promise<string> {
-  return buildSourceText(await recognizeScreenBlocks(image))
-}

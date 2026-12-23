@@ -20,7 +20,7 @@ const SYSTEM_CHUNK_LENGTH = 900
 const MAX_BATCH_PARTS = 4
 const CACHE_TTL = 30 * 60 * 1000
 const CACHE_LIMIT = 80
-const GOOGLE_CONCURRENCY = 4
+const GOOGLE_CONCURRENCY = 6
 /**
  * 谷歌快路径整体限时：多分片长文本弱网下不再逐片叠加等待。
  * 单个分片本身已有 2 秒超时，断网时第一轮就会失败；这里的整体上限只是
@@ -163,6 +163,7 @@ async function runGoogleFastPath(
   const results: string[] = new Array(partsCount).fill("")
   const failures: unknown[] = []
   let nextIndex = 0
+  let lastProgress = ""
   const controller = new AbortController()
   const cancelFromParent = () => controller.abort(parentSignal?.reason)
   if (parentSignal?.aborted) cancelFromParent()
@@ -181,7 +182,7 @@ async function runGoogleFastPath(
     }
     if (!controller.signal.aborted) cancellationCheck = setTimeout(checkCancellation, 100)
   }
-  checkCancellation()
+  if (typeof request.isCancelled === "function") checkCancellation()
   const worker = async () => {
     while (!controller.signal.aborted) {
       const index = nextIndex
@@ -194,7 +195,10 @@ async function runGoogleFastPath(
         let done = 0
         while (done < partsCount && results[done]) done += 1
         const partial = results.slice(0, done).join("")
-        if (partial) onProgress?.(partial)
+        if (partial && partial !== lastProgress) {
+          lastProgress = partial
+          onProgress?.(partial)
+        }
       } catch (error) {
         if (request.isCancelled?.() || controller.signal.aborted) throw error
         failures.push(error)
@@ -428,22 +432,16 @@ async function translateWithRetry(
   throw lastError instanceof Error ? lastError : new Error("系统翻译失败。")
 }
 
-async function translatePartWithBatchRetry(
+async function translateBatchWithRetry(
   request: TranslationRequest,
-  part: string,
+  texts: string[],
   translationHost?: Translation,
-) {
+): Promise<string> {
   let lastError: unknown
   for (let attempt = 0; attempt < 2; attempt += 1) {
     throwIfCancelled(request)
     try {
-      // Passing one chunk at a time keeps the native batch request small while
-      // retaining the more reliable batch path used by App Store content.
-      const value = await runSystemBatch(
-        { ...request, sourceText: part },
-        [part],
-        translationHost,
-      )
+      const value = await runSystemBatch(request, texts, translationHost)
       throwIfCancelled(request)
       if (!value) throw new Error("系统批量翻译没有返回可用译文。")
       return value
@@ -458,29 +456,23 @@ async function translatePartWithBatchRetry(
   throw lastError instanceof Error ? lastError : new Error("系统批量翻译失败。")
 }
 
+async function translatePartWithBatchRetry(
+  request: TranslationRequest,
+  part: string,
+  translationHost?: Translation,
+) {
+  // Passing one chunk at a time keeps the native batch request small while
+  // retaining the more reliable batch path used by App Store content.
+  return translateBatchWithRetry({ ...request, sourceText: part }, [part], translationHost)
+}
+
 async function translateGroupWithBatchRetry(
   request: TranslationRequest,
   group: string[],
   translationHost?: Translation,
 ): Promise<string> {
-  let lastError: unknown
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    throwIfCancelled(request)
-    try {
-      // 一批最多 MAX_BATCH_PARTS 片，与短文本整篇 batch 同量级，不会卡住原生会话。
-      const value = await runSystemBatch(request, group, translationHost)
-      throwIfCancelled(request)
-      if (!value) throw new Error("系统批量翻译没有返回可用译文。")
-      return value
-    } catch (error) {
-      throwIfCancelled(request)
-      if (error instanceof SystemTranslationWaitError) throw error
-      lastError = error
-      if (attempt === 1) break
-      await new Promise<void>((resolve) => setTimeout(resolve, 300))
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error("系统批量翻译失败。")
+  // 一批最多 MAX_BATCH_PARTS 片，与短文本整篇 batch 同量级，不会卡住原生会话。
+  return translateBatchWithRetry(request, group, translationHost)
 }
 
 /**
@@ -848,12 +840,14 @@ export async function translateText(text: string, options: TranslateTextOptions 
       reportEngine(options, startedAt, result.engine)
       return result.value
     }
+    let panelFinished = false
     try {
       if (panelGoogle) {
         // 系统面板：在途的很可能只是一条谷歌预热。不等它跑完，直接让原生引擎
         // 同时起跑——谷歌健康时预热已先跑一小段（收益保留），谷歌被限流/弱网时
         // 系统引擎也不会被拖到谷歌 5s 超时之后。先成功者胜。
         const systemTask = runSystemEngine(request, options.translationHost, (value) => {
+          if (panelFinished) return
           try { options.onProgress?.(value) } catch {}
         }).then((value): RaceResult => ({ value, engine: "system" }))
         const winner = await firstSuccess([
@@ -861,12 +855,14 @@ export async function translateText(text: string, options: TranslateTextOptions 
           { engine: "system", task: systemTask.then((result) => result.value) },
         ])
         throwIfCancelled(request)
+        panelFinished = true
         return adopt(winner)
       }
       const result = await pending
       throwIfCancelled(request)
       return adopt(result)
     } catch (error) {
+      panelFinished = true
       throwIfCancelled(request)
       // 共享任务失败时继续本地执行：谷歌已按既有规则进入冷却，剩下就是系统路径。
     }
@@ -1011,15 +1007,23 @@ async function translateLinesWithSystem(
   options: TranslateTextOptions,
 ): Promise<string[]> {
   if (texts.length <= 8) {
-    return translateSystemChunkOnce(texts, sourceLanguageCode, targetLanguageCode, options)
+    try {
+      return await translateSystemChunkOnce(texts, sourceLanguageCode, targetLanguageCode, options)
+    } catch (error) {
+      if (error instanceof SystemTranslationWaitError) throw error
+      // 小批失败也继续逐行补救，避免一行异常丢掉整组结果。
+    }
   }
-  try {
-    return await translateSystemChunkOnce(texts, sourceLanguageCode, targetLanguageCode, options)
-  } catch (error) {
-    if (error instanceof SystemTranslationWaitError) throw error
+  if (texts.length > 8) {
+    try {
+      return await translateSystemChunkOnce(texts, sourceLanguageCode, targetLanguageCode, options)
+    } catch (error) {
+      if (error instanceof SystemTranslationWaitError) throw error
+    }
   }
   const results = new Array<string>(texts.length).fill("")
-  const GROUP = 8
+  // 小批整组失败后直接逐行补救，避免再次重复发送同一整组。
+  const GROUP = texts.length <= 8 ? 1 : 8
   for (let start = 0; start < texts.length; start += GROUP) {
     throwIfCancelled(options)
     const group = texts.slice(start, start + GROUP)
@@ -1111,49 +1115,68 @@ export async function translateLines(
 
   const results: Array<string | undefined> = sources.map(() => undefined)
   const pending: number[] = []
+  // 相同（原文 + 源语言）行去重：截图里重复按钮/标签只翻一次，结果回填所有同文行。
+  const duplicates = new Map<number, number[]>()
+  const seenPending = new Map<string, number>()
   sources.forEach((line, index) => {
     if (!line) {
       results[index] = ""
       return
     }
-    // 2026-10-19 修复（截图只翻译前一半）：自动识别下每一行的识别结果
-    // 直接当成整行语言；若某行被误判成目标语言就会跳翻。这里恢复
-    // 「只有显式选择同语言才短路」的语义；自动识别返回 undefined 时走引擎，
-    // 由引擎按 auto 处理，不会因为误判而漏翻。
     const source = resolveSource(line)
     if (source !== "auto" && source === targetLanguageCode) {
       results[index] = line
       return
     }
-    const cached = cache.get(lineKey(line, source))
-    // 失败回退原文时不写缓存（见 commit）；这里额外挡住历史版本留下的
-    // 「译文 === 原文」记录，避免一次失败永久生效。
+    const key = lineKey(line, source)
+    const cached = cache.get(key)
     if (cached && Date.now() - cached.timestamp < CACHE_TTL
       && !(cached.value === line && source !== targetLanguageCode)) {
       results[index] = cached.value
       return
     }
+    const primary = seenPending.get(key)
+    if (primary !== undefined) {
+      let peers = duplicates.get(primary)
+      if (!peers) {
+        peers = []
+        duplicates.set(primary, peers)
+      }
+      peers.push(index)
+      return
+    }
+    seenPending.set(key, index)
     pending.push(index)
   })
   if (!pending.length) {
     return results.map((value, index) => value ?? sources[index])
   }
-  // 缓存/同语言短路已经解决的行数。判断整页失败时必须把她们算进去：
-  // 旧逻辑只看本次新翻译成功的行，若一页里只剩一行需要翻译且它失败，
-  // 整页会抛错、用户看不到其它已缓存的正常译文。
   const resolvedFromCache = results.filter((value) => value !== undefined).length
 
   // 按行落定：谷歌与系统并行写同一份 results，先到的那份生效。
   const filled = new Set<number>()
+  let headStartTimer: ReturnType<typeof setTimeout> | undefined
+  let wakeHeadStart: (() => void) | undefined
   let settleAll: () => void = () => {}
-  const allFilled = new Promise<void>((resolve) => { settleAll = resolve })
+  const allFilled = new Promise<void>((resolve) => {
+    settleAll = () => {
+      if (headStartTimer !== undefined) {
+        clearTimeout(headStartTimer)
+        headStartTimer = undefined
+      }
+      wakeHeadStart?.()
+      wakeHeadStart = undefined
+      resolve()
+    }
+  })
   const commit = (index: number, line: string, source: string, engine: EngineKind) => {
     if (filled.has(index)) return
     filled.add(index)
     results[index] = line
-    // 2026-10-19 修复：旧实现把「翻译失败回退原文」也存进缓存，
-    // 30 分钟内同一行永远返回原文（用户感受到「这一段它就是不翻」）。
-    // 只有真正与原文不同、且非空的译文才值得缓存。
+    const peers = duplicates.get(index)
+    if (peers) {
+      for (const peer of peers) results[peer] = line
+    }
     if (line && line !== sources[index]) {
       storeCache(lineKey(sources[index], source), line, engine)
     }
@@ -1221,19 +1244,21 @@ export async function translateLines(
             // 2026-10-19 修复：旧实现用 Promise.all，任何一行失败都会让整组
             // 抛错、一行都不提交（而其它组可能已经填完，页面就停在「前一半」）。
             // 现在逐行独立结算：成功的行立刻提交，失败的行留给系统批量补。
-            const settled = await Promise.all(group.indices.map(async (index) => {
+            const settled: Array<{ index: number; lineSource: string; line: string }> = []
+            for (const index of group.indices) {
+              if (filled.has(index)) continue
               const lineSource = resolveSource(sources[index])
               try {
                 const translated = (await translateGoogleChunk(
                   sources[index], lineSource, targetLanguageCode,
                 )).replace(/\s*\n+\s*/g, " ").trim()
                 if (translated) googleRequestSucceeded = true
-                return { index, lineSource, line: translated }
+                settled.push({ index, lineSource, line: translated })
               } catch (error) {
                 if (options.isCancelled?.()) throw error
-                return { index, lineSource, line: "" }
+                settled.push({ index, lineSource, line: "" })
               }
-            }))
+            }
             settled.forEach((item) => {
               if (item.line) commit(item.index, item.line, item.lineSource, "google")
             })
@@ -1253,9 +1278,16 @@ export async function translateLines(
 
   // 系统批量阶段：与谷歌并行，只补「谷歌还没给出行」的部分。
   const systemStage = async () => {
-    if (groups.length) {
-      // 谷歌先手窗口：健康网络在窗口内就把所有行填完，不必启动原生会话。
-      await new Promise<void>((resolve) => setTimeout(resolve, NATIVE_HEAD_START_MS))
+    if (groups.length && filled.size < pending.length) {
+      // 谷歌先手窗口：健康网络在窗口内就把所有行填完，立即清定时器并跳过原生会话。
+      await new Promise<void>((resolve) => {
+        wakeHeadStart = resolve
+        headStartTimer = setTimeout(() => {
+          headStartTimer = undefined
+          wakeHeadStart = undefined
+          resolve()
+        }, NATIVE_HEAD_START_MS)
+      })
     }
     if (filled.size === pending.length) return
     const missing = pending.filter((index) => !filled.has(index))

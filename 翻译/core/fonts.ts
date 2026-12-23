@@ -38,6 +38,7 @@ const MAX_BYTES = 30 * 1024 * 1024
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const listeners = new Set<(settings: FontSettings) => void>()
 let refreshTimer: ReturnType<typeof setInterval> | undefined
+let cachedSettings: FontSettings | undefined
 let lastSettingsFingerprint: string | undefined
 let importing = false
 
@@ -75,7 +76,7 @@ function decodeSettings(value: unknown): FontSettings {
   }
 }
 
-function load(): FontSettings {
+function loadFromDisk(): FontSettings {
   const path = `${FileManager.appGroupDocumentsDirectory}/${SETTINGS_FILENAME}`
   try {
     if (FileManager.isFileSync(path)) {
@@ -90,6 +91,17 @@ function load(): FontSettings {
   } catch {
     throw new FontError("无法读取字体设置，请稍后重试。")
   }
+}
+
+function load(): FontSettings {
+  if (cachedSettings) return cachedSettings
+  cachedSettings = loadFromDisk()
+  return cachedSettings
+}
+
+function loadFresh(): FontSettings {
+  cachedSettings = loadFromDisk()
+  return cachedSettings
 }
 
 function commit(settings: FontSettings): void {
@@ -123,6 +135,7 @@ function commit(settings: FontSettings): void {
   }
   try { Storage.set(STORAGE_KEY, stored, STORAGE_OPTIONS) } catch {}
   const committed = decodeSettings(stored)
+  cachedSettings = committed
   lastSettingsFingerprint = settingsFingerprint(committed)
   for (const listener of Array.from(listeners)) {
     try { listener(committed) } catch {}
@@ -135,7 +148,7 @@ function settingsFingerprint(settings: FontSettings): string {
 
 function refreshSettings(): void {
   let settings: FontSettings
-  try { settings = load() }
+  try { settings = loadFresh() }
   catch { return }
   const fingerprint = settingsFingerprint(settings)
   if (fingerprint === lastSettingsFingerprint) return
@@ -215,7 +228,7 @@ function detectFormat(data: Data): ImportedFont["format"] {
 /** Select only a previously imported font; null restores this role's system font. */
 export function selectFont(role: FontRole, font: ImportedFont | null): void {
   requireRole(role)
-  const settings = load()
+  const settings = loadFresh()
   const saved = font === null ? null : resolveFont(settings, font)
   if (saved) {
     try {
@@ -233,7 +246,7 @@ export function selectFont(role: FontRole, font: ImportedFont | null): void {
 
 export async function deleteFont(role: FontRole, font: ImportedFont): Promise<void> {
   requireRole(role)
-  const settings = load()
+  const settings = loadFresh()
   const saved = resolveFont(settings, font)
   const nextFonts = settings.fonts.filter(item => item.id !== saved.id)
   commit({
@@ -250,7 +263,7 @@ export async function deleteFont(role: FontRole, font: ImportedFont): Promise<vo
 
 /** Read only the private saved copy; never send font bytes through JavaScript. */
 export async function fontResource(font: ImportedFont): Promise<{ directory: string; filename: string }> {
-  const saved = resolveFont(load(), font)
+  const saved = resolveFont(loadFresh(), font)
   const directory = fontDirectory()
   try {
     checkSize((await FileManager.stat(`${directory}/${saved.filename}`)).size)
@@ -307,7 +320,7 @@ export async function importFont(role: FontRole): Promise<ImportedFont | null> {
     // Write the exact validated bytes, not a second copy of a possibly changed source.
     await FileManager.writeAsData(createdPath, data)
     checkSize((await FileManager.stat(createdPath)).size)
-    const latest = load() // Preserve the other role and imports made while the picker was open.
+    const latest = loadFresh() // Preserve the other role and imports made while the picker was open.
     commit({ ...latest, [role]: font, fonts: [...latest.fonts, font] })
     committed = true
     return font

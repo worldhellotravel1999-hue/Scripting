@@ -107,9 +107,6 @@ function mergeLineBlocks(blocks: OCRBlock[]): OCRBlock[] {
   return [...merged, ...withoutBox]
 }
 
-/** 仅供回归：暴露行合并以便离屏验证（生产代码只走 translateScreenOverlay）。 */
-export const mergeLineBlocksForTest = mergeLineBlocks
-
 /**
  * 译文按原框排版：贪心换行 + 字号自适应，保证盖住原文又不溢出。
  *

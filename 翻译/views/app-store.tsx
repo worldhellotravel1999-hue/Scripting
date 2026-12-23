@@ -1773,7 +1773,7 @@ function AppStoreContent(props: {
             <CardDivider />
             <AnimatedSection index={3}>
               <VStack alignment="leading" spacing={10} padding={{ horizontal: 16, vertical: 16 }} frame={{ maxWidth: "infinity", alignment: "leading" as any }}>
-                <TranslatedBlock id="app-description" snapshotScope={`share-description:${contentOwner}:${slots[1].identity}`} contentIdentity={`${contentOwner}:${slots[1].identity}`} translationFirst content={slots[1].content || ""} emptyText={slots[1].emptyText} foregroundStyle={textForeground} gradientColors={textGradientIndex === null ? undefined : TEXT_GRADIENT_COLORS[textGradientIndex]} priority={1} translationDelayMs={180} translationEnabled={!loading && !searchOpen} translationToken={contentToken + translationGeneration} translationHost={translationHost} isCancelled={() => contentSlotCancelled(1)} />
+                <TranslatedBlock id="app-description" snapshotScope={`share-description:${contentOwner}:${slots[1].identity}`} contentIdentity={`${contentOwner}:${slots[1].identity}`} translationFirst content={slots[1].content || ""} emptyText={slots[1].emptyText} foregroundStyle={textForeground} gradientColors={textGradientIndex === null ? undefined : TEXT_GRADIENT_COLORS[textGradientIndex]} priority={1} translationDelayMs={40} translationEnabled={!loading && !searchOpen} translationToken={contentToken + translationGeneration} translationHost={translationHost} isCancelled={() => contentSlotCancelled(1)} />
                </VStack>
             </AnimatedSection>
           </VStack>

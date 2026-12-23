@@ -16,7 +16,6 @@ import {
   useState,
 } from "scripting"
 import { translateText } from "../core/translate"
-import { recordDiag } from "../core/diag"
 import { detectedAutoSourceLanguage } from "../core/source-language"
 import type { TTSState } from "../core/tts"
 import { subscribeSpeaking, toggleSpeak, restartSpeak, stopSpeaking, speakingSnapshot } from "../core/tts"
@@ -496,7 +495,6 @@ export function TranslationCard(props: TranslationCardProps) {
         }
       }
       try {
-        const requestStartedAt = Date.now()
         const translated = await translateText(source, {
           sourceLanguageCode: sourceLanguage,
           targetLanguageCode: languageCode,
@@ -507,19 +505,6 @@ export function TranslationCard(props: TranslationCardProps) {
           preferSequential: props.preferSequential,
           stabilizeAutoSource: props.stabilizeAutoSource,
           autoCorrectSourceLanguage: props.autoCorrectSourceLanguage,
-          onEngineResolved: (info) => {
-            // 只诊断系统面板：首翻速度问题就在这里定位（预热命中/引擎/耗时）。
-            if (props.engineMode === "system" && languageCode === languages[0]) {
-              recordDiag("card.firstEngine", {
-                engine: info.engine,
-                engineMs: info.durationMs,
-                wallMs: Date.now() - requestStartedAt,
-                length: source.length,
-                source: sourceLanguage,
-                target: languageCode,
-              })
-            }
-          },
           onSourceLanguageDetected: (languageCode) => {
             if (!isCancelled()) {
               setAutoDetectedSourceLanguage(languageCode)

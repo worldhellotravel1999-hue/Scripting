@@ -1713,14 +1713,4 @@ export function renderDarkIcon(
   return task
 }
 
-/** 一步到位（准备 + 渲染）；需要反复微调时用 prepareDarkIcon + renderDarkIcon 更划算 */
-export async function makeDarkIcon(
-  src: UIImage,
-  onProgress?: (progress: number) => void,
-  options?: DarkIconOptions,
-): Promise<UIImage | null> {
-  const plan = await prepareDarkIcon(src)
-  if (!plan) return null
-  return renderDarkIcon(plan, options, onProgress)
-}
 

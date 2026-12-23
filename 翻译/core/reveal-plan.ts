@@ -1,21 +1,21 @@
 /**
- * 译文渐显的节奏规划（纯逻辑，不碰 UI，可在普通脚本里单测）。
+ * 译文渐显的节奏规划（纯逻辑，不碰 UI）。
  *
  * views/revealing-text.tsx 的原生 Text 与 core/font-text-html.ts 的字体
  * WebView 共用同一套阈值；core/web-text-reveal.ts 的 plainSuffixLength
  * 就是从这里对过去的。
  */
 
-/** 逐字渐显的字符上限；更长的译文整段一次到位。 */
+/** 逐字渐显的字符上限；更长的译文采用整段柔和渐入。 */
 export const TYPEWRITER_LIMIT = 160
-/** 一轮逐字回吐最多分几帧。帧越少每次重排的字越多，整体反而更稳。 */
-export const MAX_REVEAL_STEPS = 16
+/** 一轮逐字回吐最多分几帧：24 帧配合 28ms 间隔，兼顾丝滑感与低重排开销。 */
+const MAX_REVEAL_STEPS = 24
 
-export type RevealSegment = { segment: string; index: number }
+type RevealSegment = { segment: string; index: number }
 
 const segmenter: Intl.Segmenter | null = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : null
 
-export function revealSegments(text: string): RevealSegment[] {
+function revealSegments(text: string): RevealSegment[] {
   return segmenter
     ? Array.from(segmenter.segment(text), item => ({ segment: item.segment, index: item.index }))
     : Array.from(text).map((segment, index) => ({ segment, index }))
@@ -32,9 +32,9 @@ export function commonPrefixBoundary(previous: string, next: string) {
 /**
  * 逐字渐显每一帧应显示到的绝对字符偏移（按 grapheme 边界切）。
  *
- * 返回空数组 = 这一轮不要逐字、整段一次到位：
+ * 返回空数组 = 这一轮不要逐字、整段柔和渐入：
  * - 已经显示完整全文（start >= 长度）；
- * - 目标超过 TYPEWRITER_LIMIT —— 长译文逐帧重排整篇就是「瀑布式」卡顿。
+ * - 目标超过 TYPEWRITER_LIMIT —— 长译文逐帧重排整篇会造成「瀑布式」卡顿。
  */
 export function revealFrameEnds(text: string, start: number): number[] {
   if (start >= text.length) return []

@@ -23,9 +23,6 @@ type AccountRecord = {
 const APPRAVEN_IMAGES_URL = "https://appraven.net/appraven/images"
 /** AppRaven 用户头像目录（官网 Sn.userIcon = "/user/icons/"）。 */
 const APPRAVEN_USER_ICON_PATH = "/user/icons/"
-/** AppRaven 默认头像（官网 mediaById(null, userIcon) 回退 "default"）。 */
-export const APPRAVEN_DEFAULT_USER_ICON_URL = `${APPRAVEN_IMAGES_URL}${APPRAVEN_USER_ICON_PATH}default.jpg`
-
 /** 拼出 AppRaven 用户头像 URL：mediaById(id, "/user/icons/") = imagesUrl + path + (id ?? "default") + ".jpg"。 */
 export function appRavenUserIconURL(iconId: string | null | undefined): string {
   const normalized = typeof iconId === "string" ? iconId.trim() : ""
@@ -47,11 +44,6 @@ export type AppRavenSession = {
 type AppRavenPage<T> = {
   hasNext: boolean
   content: T[]
-}
-
-type AppRavenCookie = {
-  name: string
-  value: string
 }
 
 export type AppRavenCollection = {
@@ -241,14 +233,6 @@ function saveAccount(account: AccountRecord, cookie: string) {
 export function parseAppRavenMutationResult(value: unknown, label = "AppRaven mutation 结果"): { id: string } {
   if (!isRecord(value)) throw new Error(`${label}无效`)
   return { id: requireText(value.id, `${label} ID`) }
-}
-
-export function parseAppRavenCookieHeader(value: unknown): string {
-  if (!Array.isArray(value)) throw new Error("登录成功但未获取到会话 Cookie")
-  const valid = value.filter((item): item is AppRavenCookie =>
-    isRecord(item) && typeof item.name === "string" && !!item.name.trim() && typeof item.value === "string" && !!item.value)
-  if (valid.length === 0) throw new Error("登录成功但未获取到会话 Cookie")
-  return valid.map(item => `${item.name}=${item.value}`).join("; ")
 }
 
 function parseAppRavenSingleSetCookie(value: string): { name: string; value: string } | null {

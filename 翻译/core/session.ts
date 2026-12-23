@@ -6,7 +6,6 @@ declare const TranslationUIProvider: {
   finish(translation?: string | null): void
 }
 
-import { flushDiag, recordDiag } from "./diag"
 import { flushSystemTranslationCache } from "./system-cache"
 
 export function getTranslationSession() {
@@ -27,7 +26,5 @@ export function expandTranslationSheet() {
 export function finishTranslation(value?: string | null) {
   // 会话结束前把排队中的跨进程译文落盘：下一次选中同一段文字才能秒开。
   try { flushSystemTranslationCache() } catch {}
-  recordDiag("session.finish", { replacement: typeof value === "string" && value.length > 0 })
-  flushDiag()
   TranslationUIProvider.finish(value)
 }

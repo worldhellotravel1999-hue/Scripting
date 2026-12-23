@@ -115,10 +115,6 @@ async function versionIds(appid: string) {
   return ids
 }
 
-export async function fetchPriceHistory(appid: string, options: PriceHistoryOptions = {}): Promise<PriceHistoryRecord[]> {
-  return (await fetchPriceHistoryFast(appid, options)).completed
-}
-
 /**
  * 两段式价格历史：先解析 AppRaven 价格链立即返回首屏结果，再后台并行补齐
  * 版本 ID（Timbrd/Bilin）与人民币换算。UI 可先渲染首屏、完成后再替换，

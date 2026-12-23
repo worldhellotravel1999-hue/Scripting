@@ -86,15 +86,6 @@ export function readSystemTranslationCacheEntry(
   }
 }
 
-/** 读取已完成的系统译文；原文不一致、过期或为空时返回 null。 */
-export function readSystemTranslationCache(
-  text: string,
-  source: string,
-  target: string,
-): string | null {
-  return readSystemTranslationCacheEntry(text, source, target)?.value ?? null
-}
-
 /** 写入成功的系统译文；原文与译文相同（无需翻译）不落盘。 */
 export function writeSystemTranslationCache(
   text: string,
