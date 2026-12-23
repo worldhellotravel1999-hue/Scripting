@@ -218,9 +218,9 @@ function InlineLoginRow({ buttons }: { buttons: VirtualNode[] }) {
   </HStack>
 }
 
-export function AddAccountControls({ authorization, primary, disabled, login, embedded = false, graph = false, extraNodes }: {
+export function AddAccountControls({ authorization, primary, disabled, login, embedded = false, graph = false, extraNodes, closing = false }: {
   authorization: string; primary: boolean; disabled?: boolean; login: ReturnType<typeof useAccountLogin>
-  embedded?: boolean; graph?: boolean; extraNodes?: AccountFlowNode[]
+  embedded?: boolean; graph?: boolean; extraNodes?: AccountFlowNode[]; closing?: boolean
 }) {
   // Only the separate inline controls need bitmap assets.
   const [icons] = useState(() => graph ? null : {
@@ -263,7 +263,7 @@ export function AddAccountControls({ authorization, primary, disabled, login, em
       : session ? (login.checking ? "正在检查授权结果…" : "请在 Safari 完成授权后返回，系统会自动检测") : undefined
     // The toolbar capsule closes the root menu. Only nested steps need Back.
     if (session || step !== "idle") choices.push({ icon: session ? "cancel" : "back", title: session ? "取消授权" : "返回",
-      variant: "ghost",
+      variant: "ghost", retract: true,
       label: session ? "取消 Safari 授权" : step === "site" ? "返回登录方式" : "返回账号管理",
       disabled: login.busy, action: () => {
         if (!graphMounted.current || login.busy) return
@@ -274,6 +274,7 @@ export function AddAccountControls({ authorization, primary, disabled, login, em
     return <AccountGraphCard key={session ? "waiting" : step} provider="workbuddy" choices={choices}
       columns={!session && step === "site" ? 1 : undefined}
       extraNodes={!session && step === "idle" ? extraNodes : undefined}
+      closing={closing}
       notice={{ message, busy: login.busy, error: login.error, waiting: !!session }} />
   }
 

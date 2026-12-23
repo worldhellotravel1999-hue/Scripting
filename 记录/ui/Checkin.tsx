@@ -11,6 +11,7 @@ import { refreshBalanceAfterMutation } from "./balanceRefresh"
 import { layout, matrixTones, nativeGlass, Outline, palette } from "./DashboardTheme"
 import { raccoonCalendarCells } from "./RaccoonCheckin"
 import { calendarDates, calendarGridHeight, calendarMonth, calendarRowGap, calendarTileHeight, calendarTileRadius, calendarWeekdayHeight } from "./calendarLayout"
+import { foregroundInterval } from "./foregroundInterval"
 
 const eligible = (account: Account) => account.site === "cn" && !account.enterpriseId
 const message = (error: unknown) => error instanceof Error ? error.message : String(error)
@@ -21,8 +22,18 @@ type CalendarState = { key: string; results: CalendarResult[] }
 // Keep the last calendar across account-page visits so reopening the list does not
 // reload every account's activity again. Fresh data is still fetched after a
 // check-in, an account change or when the cached snapshot is old.
-type CalendarCacheEntry = { key: string; loader: typeof fetchCheckinCalendar; results: CalendarResult[]; at: number }
+type CalendarCacheEntry = { key: string; loader: typeof fetchCheckinCalendar; results: CalendarResult[]; at: number; hasError?: boolean }
 const calendarCacheTTL = 5 * 60_000
+const calendarErrorCacheTTL = 60_000
+
+function formatCheckinError(raw: string): string {
+  const cleaned = rowMessage(raw)
+  if (!cleaned) return ""
+  if (/12153|refresh\s*token.*invalid|invalid.*refresh\s*token/i.test(cleaned)) {
+    return "凭据已失效，请重新授权"
+  }
+  return cleaned
+}
 let calendarCache: CalendarCacheEntry | null = null
 let calendarCacheEpoch = 0
 
@@ -128,9 +139,7 @@ export function useCheckinOperation() {
     lock.current = true
     setRunning(true)
     setLastRun({ day: startedDay, results: {} })
-    // Reads that started before the check-in must not repopulate the cache afterwards.
-    calendarCacheEpoch += 1
-    calendarCache = null
+    let succeeded = 0
     try {
       for (const { uid } of pending) {
         const current = accounts().find(account => account.uid === uid)
@@ -139,6 +148,7 @@ export function useCheckinOperation() {
         const result: CheckinResult = {}
         try {
           await checkin(uid)
+          succeeded += 1
           try { await refreshBalanceAfterMutation(uid) }
           catch (error) { result.balanceError = message(error) }
         } catch (error) { result.error = message(error) }
@@ -147,10 +157,12 @@ export function useCheckinOperation() {
     } finally {
       lock.current = false
       setRunning(false)
-      setCompletedRuns(value => value + 1)
-      // Check-in changes the heatmap; the next view must read it again.
-      calendarCacheEpoch += 1
-      calendarCache = null
+      if (succeeded > 0) {
+        setCompletedRuns(value => value + 1)
+        // Only invalidate the heatmap when at least one check-in actually succeeded.
+        calendarCacheEpoch += 1
+        calendarCache = null
+      }
     }
   }
   return { running, lastRun, completedRuns, checkInAll }
@@ -175,9 +187,10 @@ function sourceStatus(day: string, source: CheckinSource, items: Account[], oper
   const errors = items.flatMap(item => {
     const result = results?.[item.uid]
     const failure = item.checkedIn !== day ? result?.error : undefined
-    const note = failure ? `签到失败 · ${rowMessage(failure) || "请重试"}`
-      : result?.balanceError ? `余额更新失败 · ${rowMessage(result.balanceError) || "请刷新"}` : undefined
-    return note ? [{ text: note, failure: !!failure }] : []
+    const reason = failure ? formatCheckinError(failure) : result?.balanceError ? formatCheckinError(result.balanceError) : ""
+    const note = failure ? `签到失败 · ${reason || "请重试"}`
+      : result?.balanceError ? `余额更新失败 · ${reason || "请刷新"}` : undefined
+    return note ? [{ text: note, failure: !!failure, reason }] : []
   })
   const failed = errors.some(error => error.failure)
   return {
@@ -255,26 +268,51 @@ function checkinMessages(work: AccountCheckin, code: AccountCheckin): CheckinNot
   return [...messages].map(([text, failure]) => ({ text, tone: failure ? "red" : "orange" }))
 }
 
-// Keep every notice on one line and rotate the rest in place.
+// Keep every notice on one line, rotate cleanly in foreground when multiple exist, and allow tap to advance.
 function NoticeLine({ notices }: { notices: CheckinNotice[] }) {
   const [index, setIndex] = useState(0)
-  const active = Math.min(index, notices.length - 1)
+  const signature = notices.map(notice => `${notice.tone}:${notice.text}`).join("|")
+  const count = notices.length
+  const active = count > 0 ? Math.min(index, count - 1) : 0
   const current = notices[active]
+
   useEffect(() => {
-    if (notices.length < 2) return
-    const timer = setInterval(() => {
-      try { setIndex(value => (value + 1) % notices.length) }
+    setIndex(0)
+  }, [signature])
+
+  useEffect(() => {
+    if (count < 2) return
+    return foregroundInterval(() => {
+      try { setIndex(value => (value + 1) % count) }
       catch (error) { console.warn("轮换日历提示失败", error) }
-    }, 2800)
-    return () => clearInterval(timer)
-  }, [notices.length])
-  return <Text font="caption" foregroundStyle={palette[current.tone]}
-    lineLimit={1} truncationMode="tail" minScaleFactor={0.8}
-    frame={{ maxWidth: "infinity", alignment: "leading" }}
-    contentTransition="opacity" animation={{ animation: Animation.easeOut(0.26), value: current.text }}
-    accessibilityLabel={notices.length > 1 ? `${current.text}，${active + 1}/${notices.length}` : current.text}>
-    {current.text}
-  </Text>
+    }, 3500)
+  }, [count, signature])
+
+  if (!current) return <VStack />
+
+  const line = <HStack spacing={6} frame={{ maxWidth: "infinity", alignment: "leading" }}>
+    <Text font="caption" foregroundStyle={palette[current.tone]}
+      lineLimit={1} truncationMode="tail" minScaleFactor={0.8}
+      frame={{ maxWidth: "infinity", alignment: "leading" }}
+      contentTransition="opacity" animation={{ animation: Animation.easeOut(0.26), value: `${active}:${current.text}` }}>
+      {current.text}
+    </Text>
+    {count > 1 && <Text font={9} fontWeight="medium" monospacedDigit foregroundStyle={palette.muted} fixedSize>
+      {`${active + 1}/${count}`}
+    </Text>}
+  </HStack>
+
+  if (count < 2) {
+    return <VStack spacing={0} frame={{ maxWidth: "infinity", alignment: "leading" }}
+      accessibilityElement="combine" accessibilityLabel={current.text}>
+      {line}
+    </VStack>
+  }
+
+  return <PressButton title={current.text} value={`${active + 1}/${count}`} hint="轻点切换下一条提示"
+    feedbackScale={false} action={() => setIndex(value => (value + 1) % count)}>
+    {line}
+  </PressButton>
 }
 
 export function CheckinCard({ display, demoCalendar, loadCalendar = fetchCheckinCalendar }: {
@@ -294,7 +332,8 @@ export function CheckinCard({ display, demoCalendar, loadCalendar = fetchCheckin
     if (demoCalendar || !supported.length) return
     const epoch = calendarCacheEpoch
     const cached = calendarCache
-    if (cached?.key === calendarCacheKey && cached.loader === loadCalendar && Date.now() - cached.at < calendarCacheTTL) {
+    const cacheTTL = cached?.hasError ? calendarErrorCacheTTL : calendarCacheTTL
+    if (cached?.key === calendarCacheKey && cached.loader === loadCalendar && Date.now() - cached.at < cacheTTL) {
       setCalendar(current => current?.key === calendarKey && current.results === cached.results
         ? current
         : { key: calendarKey, results: cached.results })
@@ -308,9 +347,9 @@ export function CheckinCard({ display, demoCalendar, loadCalendar = fetchCheckin
       } catch (error) { return { uid: account.uid, error: message(error) } }
     })).then(results => {
       if (!active || epoch !== calendarCacheEpoch) return
-      // A failed account must be retried the next time the page opens.
-      if (!results.some(result => result.error))
-        calendarCache = { key: calendarCacheKey, loader: loadCalendar, results, at: Date.now() }
+      // Cache failed results briefly (60s) to avoid hammering dead tokens; credential changes invalidate key immediately.
+      const hasError = results.some(result => result.error)
+      calendarCache = { key: calendarCacheKey, loader: loadCalendar, results, at: Date.now(), hasError }
       setCalendar({ key: calendarKey, results })
     }).catch(error => {
       if (active && epoch === calendarCacheEpoch)
@@ -321,7 +360,7 @@ export function CheckinCard({ display, demoCalendar, loadCalendar = fetchCheckin
 
   const calendarResults = demoCalendar ?? (calendar?.key === calendarKey ? calendar.results : null)
   const calendarFailed = calendarResults?.some(result => result.error) ?? false
-  const calendarErrors = new Set(calendarResults?.map(result => rowMessage(result.error ?? "")).filter(Boolean))
+  const calendarErrors = [...new Set(calendarResults?.map(result => formatCheckinError(result.error ?? "")).filter(Boolean) ?? [])]
   const cells = calendarCells(day, supported, calendarResults ?? [])
   const calendarIncomplete = !!supported.length && !!calendarResults &&
     (calendarResults.some(result => result.data?.incomplete) || cells.some(cell => cell.unknown))
@@ -333,11 +372,18 @@ export function CheckinCard({ display, demoCalendar, loadCalendar = fetchCheckin
     seenNotices.add(text)
     notices.push({ text, tone })
   }
+  const reportedReasons = new Set([...workStatus.errors, ...codeStatus.errors].map(error => error.reason).filter(Boolean))
   for (const notice of checkinMessages(workStatus, codeStatus)) addNotice(notice.text, notice.tone)
-  if (calendarFailed) addNotice("部分活动记录读取失败", "orange")
-  else if (calendarIncomplete) addNotice("部分活动记录未知", "orange")
-  for (const error of calendarErrors) addNotice(error, "orange")
-  const noticeKey = notices.map(notice => `${notice.tone}:${notice.text}`).join("|")
+  if (calendarFailed) {
+    const freshErrors = calendarErrors.filter(error => !reportedReasons.has(error))
+    if (freshErrors.length > 0) {
+      for (const error of freshErrors) addNotice(`部分活动记录读取失败 · ${error}`, "orange")
+    } else if (!reportedReasons.size) {
+      addNotice("部分活动记录读取失败", "orange")
+    }
+  } else if (calendarIncomplete) {
+    addNotice("部分活动记录未知", "orange")
+  }
   const summary = checkinProgress(workStatus.completed + codeStatus.completed, workStatus.total + codeStatus.total,
     workStatus.running || codeStatus.running, workStatus.failed || codeStatus.failed)
   const { results: workResults } = workStatus
@@ -393,6 +439,6 @@ export function CheckinCard({ display, demoCalendar, loadCalendar = fetchCheckin
       <CheckinControls work={workStatus} code={codeStatus} />
     </HStack>
     <CalendarGrid day={day} cells={cells} codeCells={codeCells} workCount={supported.length} codeCount={code.length} />
-    {notices.length > 0 && <NoticeLine key={noticeKey} notices={notices} />}
+    {notices.length > 0 && <NoticeLine notices={notices} />}
   </VStack>
 }

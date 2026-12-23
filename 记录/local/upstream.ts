@@ -1,4 +1,5 @@
 import { fetch } from "scripting"
+import { catalogOffer, catalogPromotions, type Offer } from "./modelPricing"
 import { freshRaccoonCredential, raccoonBalance, raccoonModels, RACCOON_ROOT } from "./raccoon"
 import { accountCredentialVersion, accounts, credential, modelCatalog, normalizeAvatarUrl, saveCredential, saveCredentialIfCurrent, saveModelCatalog, todayInChina, updateAccount, type Account, type Credential, type ModelEntry, type ModelRealm, type Site } from "./store"
 
@@ -554,18 +555,30 @@ function fetchCatalog(account: Credential, path: string): Promise<any> {
   })
 }
 
-// 目录 = /v3/config（全量）与 /console 企业端点（cli agent 过滤）的并集；两路并发、各自容错。
-export async function fetchModels(uid: string): Promise<Array<Pick<ModelEntry, "id" | "name">>> {
+type FetchedModel = { id: string; name: string; offer?: Offer }
+
+// 目录 = /v3/config（全量及促销活动）与 /console 企业端点（cli agent 过滤）的并集；两路并发、各自容错。
+export async function fetchModels(uid: string): Promise<FetchedModel[]> {
   if (accounts().find(item => item.uid === uid)?.site === "raccoon") return raccoonModels(await freshCredential(uid))
   let account: Credential
   try { account = await freshCredential(uid) }
   catch (error) { throw new Error(`获取模型列表失败：${text(error)}`) }
-  const entries = new Map<string, Pick<ModelEntry, "id" | "name">>()
+  const entries = new Map<string, FetchedModel>()
+  let promos: ReturnType<typeof catalogPromotions> | undefined
   const collect = (raw: any) => {
     for (const item of Array.isArray(raw) ? raw : []) {
       if (typeof item?.id !== "string" || !item.id || item.disabled === true) continue
-      if (nonChatModel(item.id, Number(item.maxOutputTokens) || 0, Array.isArray(item.tags) ? item.tags.map(String) : [])) continue
-      if (!entries.has(item.id)) entries.set(item.id, { id: item.id, name: String(item.name || item.id) })
+      const tags = Array.isArray(item.tags) ? item.tags.map(String) : []
+      if (nonChatModel(item.id, Number(item.maxOutputTokens) || 0, tags)) continue
+      const offer = catalogOffer(item.credits, item.tags, promos?.get(item.id))
+      const existing = entries.get(item.id)
+      if (!existing) {
+        entries.set(item.id, { id: item.id, name: String(item.name || item.id), ...(offer ? { offer } : {}) })
+      } else if (!existing.offer && offer) {
+        existing.offer = offer
+      } else if (existing.offer && existing.offer.base === undefined && offer?.base !== undefined) {
+        existing.offer = { ...existing.offer, base: offer.base }
+      }
     }
   }
   const errors: string[] = []
@@ -573,8 +586,10 @@ export async function fetchModels(uid: string): Promise<Array<Pick<ModelEntry, "
     fetchCatalog(account, "/v3/config"),
     fetchCatalog(account, "/console/enterprises/personal/models"),
   ])
-  if (config.status === "fulfilled") collect(config.value?.models)
-  else errors.push(text(config.reason))
+  if (config.status === "fulfilled") {
+    promos = catalogPromotions(config.value?.modelPromotions)
+    collect(config.value?.models)
+  } else errors.push(text(config.reason))
   if (consoleModels.status === "fulfilled") {
     const data = consoleModels.value
     const cli = data?.agents?.find((agent: any) => agent?.name === "cli")?.models
@@ -588,7 +603,8 @@ export async function fetchModels(uid: string): Promise<Array<Pick<ModelEntry, "
     const realm: ModelRealm = account.site === "cn" ? "cn" : "global"
     for (const item of modelCatalog()) {
       if (item.realm === realm && item.uids.includes(uid) && !entries.has(item.id)) {
-        entries.set(item.id, { id: item.id, name: item.name })
+        const cachedOffer = item.offers?.[uid]
+        entries.set(item.id, { id: item.id, name: item.name, ...(cachedOffer ? { offer: cachedOffer } : {}) })
       }
     }
   }
@@ -604,15 +620,26 @@ export async function refreshAccountModels(uid: string): Promise<ModelEntry[]> {
   const merged = new Map<string, ModelEntry>()
   for (const item of modelCatalog()) {
     const keepUids = item.realm === realm ? item.uids.filter(id => id !== uid) : [...item.uids]
-    if (keepUids.length) merged.set(`${item.realm}:${item.id}`, { ...item, uids: keepUids })
+    if (keepUids.length) {
+      let nextOffers: Record<string, Offer> | undefined
+      if (item.offers) {
+        const remaining = Object.fromEntries(Object.entries(item.offers).filter(([k]) => keepUids.includes(k)))
+        if (Object.keys(remaining).length) nextOffers = remaining
+      }
+      merged.set(`${item.realm}:${item.id}`, {
+        id: item.id, name: item.name, realm: item.realm, uids: keepUids,
+        ...(nextOffers ? { offers: nextOffers } : {}),
+      })
+    }
   }
-  for (const { id, name } of fetched) {
+  for (const { id, name, offer } of fetched) {
     const key = `${realm}:${id}`
     const existing = merged.get(key)
     if (existing) {
       if (!existing.uids.includes(uid)) existing.uids.push(uid)
+      if (offer) existing.offers = { ...existing.offers, [uid]: offer }
     } else {
-      merged.set(key, { id, name, realm, uids: [uid] })
+      merged.set(key, { id, name, realm, uids: [uid], ...(offer ? { offers: { [uid]: offer } } : {}) })
     }
   }
   const list = [...merged.values()]
@@ -629,7 +656,10 @@ export async function refreshModelCatalog(): Promise<ModelEntry[]> {
     try {
       return { account, realm, entries: await fetchModels(account.uid), error: null as string | null }
     } catch (cause) {
-      return { account, realm, entries: previous.filter(item => item.realm === realm && item.uids.includes(account.uid)), error: text(cause) }
+      const fallback: FetchedModel[] = previous
+        .filter(item => item.realm === realm && item.uids.includes(account.uid))
+        .map(item => ({ id: item.id, name: item.name, ...(item.offers?.[account.uid] ? { offer: item.offers[account.uid] } : {}) }))
+      return { account, realm, entries: fallback, error: text(cause) }
     }
   }))
   const errors: string[] = []
@@ -637,11 +667,15 @@ export async function refreshModelCatalog(): Promise<ModelEntry[]> {
   for (const { account, realm, entries, error } of results) {
     if (error === null) refreshed++
     else errors.push(`${account.nickname}：${error}`)
-    for (const { id, name } of entries) {
+    for (const { id, name, offer } of entries) {
       const key = `${realm}:${id}`
       const existing = merged.get(key)
-      if (existing) existing.uids.push(account.uid)
-      else merged.set(key, { id, name, realm, uids: [account.uid] })
+      if (existing) {
+        existing.uids.push(account.uid)
+        if (offer) existing.offers = { ...existing.offers, [account.uid]: offer }
+      } else {
+        merged.set(key, { id, name, realm, uids: [account.uid], ...(offer ? { offers: { [account.uid]: offer } } : {}) })
+      }
     }
   }
   if (!refreshed) throw new Error(errors[0] || "没有可用账号，请先登录")

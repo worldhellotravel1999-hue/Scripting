@@ -5,6 +5,24 @@ import { clearPendingStop, pendingStopId, serviceActivityRef } from "./local/ser
 import { compactUsageHistory, flushUsageRecords, migrateCredentialKeys } from "./local/store"
 import { App } from "./ui/App"
 
+// Script.onError 在旧版宿主可能不存在；单独归档原生 URLSession 流取消后的已知尾回调异常，避免干扰脚本运行。
+try {
+  const scriptWithError = Script as typeof Script & { onError?: (handler: (error: any) => void) => void }
+  if (typeof scriptWithError.onError === "function") scriptWithError.onError((error: any) => {
+    const message = String(error?.message ?? error)
+    const runtime = /^Stream is (?:closed or errored|errored)$/.test(message)
+    if (runtime) {
+      console.warn("[Scripting runtime] " + message)
+      return
+    }
+    try {
+      const list = Storage.get<string[]>("wb2api.local.errs") ?? []
+      list.push([String(error), error?.name ?? "", error?.stack ?? ""].filter(Boolean).join("\n"))
+      Storage.set("wb2api.local.errs", list.slice(-20))
+    } catch { }
+  })
+} catch { }
+
 async function run() {
   let exiting = false
   const exitAfterActivityEnds = async (runId: string, activityId: string) => {
