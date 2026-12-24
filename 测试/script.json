@@ -1,45 +1,46 @@
 {
-  "entry" : "index.tsx",
-  "description" : "View overall rankings across AI models on front-end web development tasks, including agentic coding workflows",
-  "localizedNames" : {
-    "ru" : "",
-    "es" : "",
-    "en" : "Overall",
-    "fr" : "",
-    "ja" : "",
-    "it" : "",
-    "de" : "",
-    "zh" : "",
-    "pt" : ""
+  "entry": "index.tsx",
+  "description": "Detect which configured AI channels and models are currently usable: sends real requests one by one, marks results with green/red dots, and reports failure reason, response time and stability score.",
+  "localizedNames": {
+    "ru": "",
+    "es": "",
+    "en": "Overall",
+    "fr": "",
+    "ja": "",
+    "it": "",
+    "de": "",
+    "zh": "Overall",
+    "pt": ""
   },
-  "icon" : "brain.head.profile",
-  "contributors" : [
-
+  "icon": "brain.head.profile",
+  "contributors": [],
+  "author": {
+    "name": "worldhellotravel1999-hue",
+    "github": "worldhellotravel1999-hue"
+  },
+  "name": "Overall",
+  "remoteResource": {
+    "hash": "fa7f01220dc6ee977db41ecd9e5c5d5e",
+    "autoUpdateInterval": 3600,
+    "url": "https://github.com/worldhellotravel1999-hue/Scripting/tree/main/测试"
+  },
+  "intentInputTypes": [],
+  "permissions": [
+    "fileSystem"
   ],
-  "author" : null,
-  "name" : "Overall",
-  "remoteResource" : {
-    "hash" : "fa7f01220dc6ee977db41ecd9e5c5d5e",
-    "autoUpdateInterval" : 3600,
-    "url" : "https:\/\/github.com\/worldhellotravel1999-hue\/Scripting\/tree\/main\/测试"
+  "iconImage": "",
+  "localizedDescriptions": {
+    "en": "Detect which configured AI channels and models are currently usable: sends real requests one by one, marks results with green/red dots, and reports failure reason, response time and stability score.",
+    "ru": "",
+    "zh": "检测当前已配置的 AI 渠道与模型是否可用：逐个发送真实请求，以绿点/红点标记结果，并给出失败原因、响应时间与稳定性评分。",
+    "de": "",
+    "fr": "",
+    "pt": "",
+    "it": "",
+    "es": "",
+    "ja": ""
   },
-  "intentInputTypes" : [
-
-  ],
-  "permissions" : null,
-  "iconImage" : "",
-  "localizedDescriptions" : {
-    "en" : "A small tool for your own use to help you figure out \"which AI channels\/which models can still be used now\". It automatically reads the AI ​​model configuration configured by Scripting, sends a real request one by one to detect the activity, directly marks the results with green dots\/red dots, and gives the failure reason, response time and stability score.",
-    "ru" : "",
-    "zh" : "",
-    "de" : "",
-    "fr" : "",
-    "pt" : "",
-    "it" : "",
-    "es" : "",
-    "ja" : ""
-  },
-  "color" : "rgba(11, 91, 0, 1.00)",
-  "runInApp" : false,
-  "version" : "1.0.2"
+  "color": "rgba(11, 91, 0, 1.00)",
+  "runInApp": false,
+  "version": "1.0.2"
 }

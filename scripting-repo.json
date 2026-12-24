@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "scripts": [
+    { "slug": "report-ip", "path": "检测", "tags": ["ip", "network", "diagnostics", "widget"] },
+    { "slug": "overall", "path": "测试", "tags": ["ai", "benchmark", "diagnostics"] },
+    { "slug": "tg-client", "path": "消息", "tags": ["telegram", "chat", "sync"] },
+    { "slug": "translate", "path": "翻译", "tags": ["translation", "appstore", "github"] },
+    { "slug": "workfree", "path": "记录", "tags": ["usage", "api", "openai", "dashboard"] }
+  ]
+}

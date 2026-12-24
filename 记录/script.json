@@ -1,45 +1,44 @@
 {
-  "localizedNames" : {
-    "fr" : "",
-    "zh" : "",
-    "pt" : "",
-    "de" : "",
-    "it" : "",
-    "ru" : "",
-    "es" : "",
-    "en" : "",
-    "ja" : ""
+  "localizedNames": {
+    "fr": "",
+    "zh": "WorkFree",
+    "pt": "",
+    "de": "",
+    "it": "",
+    "ru": "",
+    "es": "",
+    "en": "WorkFree",
+    "ja": ""
   },
-  "description" : "Usage & balances · Daily check-ins  \n> OpenAI-compatible API · Chat Completions > ⌁ Local\/LAN access · iCloud credential sync",
-  "icon" : "terminal.fill",
-  "localizedDescriptions" : {
-    "fr" : "",
-    "zh" : "",
-    "pt" : "",
-    "de" : "",
-    "it" : "",
-    "ru" : "",
-    "es" : "",
-    "en" : "",
-    "ja" : ""
+  "description": "Usage & balances · Daily check-ins · OpenAI-compatible API (Chat Completions) · Local/LAN access · iCloud credential sync",
+  "icon": "terminal.fill",
+  "localizedDescriptions": {
+    "fr": "",
+    "zh": "用量与余额、每日签到；提供 OpenAI 兼容 API（Chat Completions）、本机/局域网访问与 iCloud 凭据同步。",
+    "pt": "",
+    "de": "",
+    "it": "",
+    "ru": "",
+    "es": "",
+    "en": "Usage & balances · Daily check-ins · OpenAI-compatible API (Chat Completions) · Local/LAN access · iCloud credential sync",
+    "ja": ""
   },
-  "color" : "rgba(102, 196, 235,1)",
-  "entry" : "index.tsx",
-  "remoteResource" : {
-    "autoUpdateInterval" : 3600,
-    "url" : "https:\/\/github.com\/worldhellotravel1999-hue\/Scripting\/tree\/main\/记录",
-    "hash" : "6a120d22572554635cfe1218b6f0fdb3"
+  "color": "rgba(102, 196, 235,1)",
+  "entry": "index.tsx",
+  "remoteResource": {
+    "autoUpdateInterval": 3600,
+    "url": "https://github.com/worldhellotravel1999-hue/Scripting/tree/main/记录",
+    "hash": "6a120d22572554635cfe1218b6f0fdb3"
   },
-  "runInApp" : false,
-  "intentInputTypes" : [
-
-  ],
-  "contributors" : [
-
-  ],
-  "iconImage" : "",
-  "permissions" : null,
-  "author" : null,
-  "version" : "1.2.0",
-  "name" : "WorkFree"
+  "runInApp": false,
+  "intentInputTypes": [],
+  "contributors": [],
+  "iconImage": "",
+  "permissions": [],
+  "author": {
+    "name": "worldhellotravel1999-hue",
+    "github": "worldhellotravel1999-hue"
+  },
+  "version": "1.2.0",
+  "name": "WorkFree"
 }

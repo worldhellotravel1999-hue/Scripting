@@ -1,50 +1,54 @@
 {
-  "contributors" : [
-
-  ],
-  "version" : "2.4.90",
-  "localizedNames" : {
-    "es" : "Adult",
-    "ja" : "Adult",
-    "en" : "Adult",
-    "it" : "Adult",
-    "zh" : "Adult",
-    "ko" : "Adult",
-    "ru" : "Adult",
-    "pt" : "Adult",
-    "de" : "Adult",
-    "fr" : "Adult"
+  "contributors": [],
+  "version": "2.4.90",
+  "localizedNames": {
+    "es": "Adult",
+    "ja": "Adult",
+    "en": "Adult",
+    "it": "Adult",
+    "zh": "Adult",
+    "ko": "Adult",
+    "ru": "Adult",
+    "pt": "Adult",
+    "de": "Adult",
+    "fr": "Adult"
   },
-  "permissions" : null,
-  "entry" : "index.tsx",
-  "runInApp" : false,
-  "intentInputTypes" : [
+  "permissions": [
+    "fileSystem",
+    "photos"
+  ],
+  "entry": "index.tsx",
+  "runInApp": false,
+  "intentInputTypes": [
     "URLs",
     "Texts",
     "Images"
   ],
-  "name" : "翻译",
-  "author" : null,
-  "description" : "App Store 与 GitHub README\/Release 翻译工具，支持仓库主页和 README 文件链接。",
-  "icon" : "network",
-  "iconImage" : "",
-  "color" : "rgba(28, 140, 255, 1)",
-  "localizedDescriptions" : {
-    "ja" : "App Store の説明と GitHub の README／リリースを翻訳します。",
-    "zh" : "翻译 App Store 说明，以及 GitHub 仓库 README 和 Release。",
-    "en" : "Translate App Store descriptions and GitHub READMEs\/releases from repository or README links.",
-    "pt" : "Traduza descrições da App Store e READMEs\/releases do GitHub.",
-    "it" : "Traduci le descrizioni dell'App Store e i README\/release di GitHub.",
-    "de" : "App-Store-Beschreibungen und GitHub-READMEs\/Releases übersetzen.",
-    "ru" : "Перевод описаний App Store и README\/релизов GitHub.",
-    "ko" : "App Store 설명과 GitHub README\/릴리스를 번역합니다.",
-    "fr" : "Traduisez les descriptions App Store et les README\/versions GitHub.",
-    "es" : "Traduce descripciones de App Store y READMEs\/versiones de GitHub."
+  "name": "翻译",
+  "author": {
+    "name": "worldhellotravel1999-hue",
+    "github": "worldhellotravel1999-hue"
   },
-  "remoteDefinitionId" : null,
-  "remoteResource" : {
-    "url" : "https:\/\/github.com\/worldhellotravel1999-hue\/Scripting\/tree\/main\/翻译",
-    "hash" : "be37fcf98272f981e7611a1dd5d0728c",
-    "autoUpdateInterval" : 3600
+  "description": "App Store 与 GitHub README/Release 翻译工具，支持仓库主页和 README 文件链接。",
+  "icon": "network",
+  "iconImage": "",
+  "color": "rgba(28, 140, 255, 1)",
+  "localizedDescriptions": {
+    "ja": "App Store の説明と GitHub の README／リリースを翻訳します。",
+    "zh": "翻译 App Store 说明，以及 GitHub 仓库 README 和 Release。",
+    "en": "Translate App Store descriptions and GitHub READMEs/releases from repository or README links.",
+    "pt": "Traduza descrições da App Store e READMEs/releases do GitHub.",
+    "it": "Traduci le descrizioni dell'App Store e i README/release di GitHub.",
+    "de": "App-Store-Beschreibungen und GitHub-READMEs/Releases übersetzen.",
+    "ru": "Перевод описаний App Store и README/релизов GitHub.",
+    "ko": "App Store 설명과 GitHub README/릴리스를 번역합니다.",
+    "fr": "Traduisez les descriptions App Store et les README/versions GitHub.",
+    "es": "Traduce descripciones de App Store y READMEs/versiones de GitHub."
+  },
+  "remoteDefinitionId": null,
+  "remoteResource": {
+    "url": "https://github.com/worldhellotravel1999-hue/Scripting/tree/main/翻译",
+    "hash": "be37fcf98272f981e7611a1dd5d0728c",
+    "autoUpdateInterval": 3600
   }
 }

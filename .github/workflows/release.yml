@@ -1,0 +1,33 @@
+name: Publish Scripting packages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scripting-latest
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'worldhellotravel1999-hue/Scripting'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Validate publishing manifest and script.json files
+        run: python3 .github/scripts/release.py validate
+      - name: Build deterministic .scripting packages
+        run: python3 .github/scripts/release.py build "$RUNNER_TEMP/packages"
+      - name: Publish rolling "latest" release and verify downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 .github/scripts/release.py publish "$RUNNER_TEMP/packages"
