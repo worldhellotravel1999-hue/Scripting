@@ -214,6 +214,15 @@ def gh_json(*args: str):
     return json.loads(run("gh", "api", *args))
 
 
+def find_release(repo: str):
+    """Return the rolling release (drafts included) or None."""
+    data = json.loads(run("gh", "api", f"repos/{repo}/releases?per_page=100"))
+    for item in data:
+        if isinstance(item, dict) and item.get("tag_name") == TAG:
+            return item
+    return None
+
+
 def release_notes(repo: str, head: str, packages) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
@@ -259,34 +268,26 @@ def publish(outdir: Path) -> None:
         slug = entry["slug"]
         summary.append((slug, meta["name"], meta["version"], digests[f"{slug}.scripting"]))
 
-    existing = run(
-        "gh",
-        "release",
-        "list",
-        "--repo",
-        repo,
-        "--limit",
-        "200",
-        "--json",
-        "tagName",
-        "--jq",
-        f'.[] | select(.tagName == "{TAG}") | .tagName',
-    )
-    if not existing:
+    existing = find_release(repo)
+    if existing is None:
         run(
             "gh",
-            "release",
-            "create",
-            TAG,
-            "--repo",
-            repo,
-            "--draft",
-            "--target",
-            head,
-            "--title",
-            "Latest",
-            "--notes",
-            "Rolling release of .scripting packages.",
+            "api",
+            "-X",
+            "POST",
+            f"repos/{repo}/releases",
+            "-f",
+            f"tag_name={TAG}",
+            "-f",
+            f"target_commitish={head}",
+            "-f",
+            "name=Latest",
+            "-f",
+            "body=Rolling release of .scripting packages.",
+            "-F",
+            "draft=true",
+            "--jq",
+            ".id",
         )
 
     pending = list(packages)
@@ -296,17 +297,19 @@ def publish(outdir: Path) -> None:
             ["gh", "release", "upload", TAG, *[str(p) for p in pending], "--clobber", "--repo", repo],
             check=True,
         )
-        data = gh_json(f"repos/{repo}/releases/tags/{TAG}")
-        remote = {a["name"]: a.get("digest") for a in data.get("assets", []) if a.get("state") == "uploaded"}
+        data = find_release(repo)
+        remote = {a["name"]: a.get("digest") for a in (data or {}).get("assets", []) if a.get("state") == "uploaded"}
         pending = [p for p in pending if remote.get(p.name) != digests[p.name]]
         if not pending:
             break
     if pending:
         fail(f"unverified uploads: {[p.name for p in pending]}")
 
-    data = gh_json(f"repos/{repo}/releases/tags/{TAG}")
+    data = find_release(repo)
+    if data is None:
+        fail("rolling release not found after upload")
     if data.get("draft"):
-        run("gh", "release", "edit", TAG, "--repo", repo, "--target", head, "--draft=false", "--latest")
+        run("gh", "api", "-X", "PATCH", f"repos/{repo}/releases/{data['id']}", "-F", "draft=false", "-F", "make_latest=true", "--jq", ".id")
 
     for p in packages:
         url = f"https://github.com/{repo}/releases/download/{TAG}/{p.name}"
@@ -324,7 +327,19 @@ def publish(outdir: Path) -> None:
             fail(f"download verification failed: {url}")
 
     run("gh", "api", "-X", "PATCH", f"repos/{repo}/git/refs/tags/{TAG}", "-f", f"sha={head}", "-F", "force=true")
-    run("gh", "release", "edit", TAG, "--repo", repo, "--notes", release_notes(repo, head, summary))
+    run(
+        "gh",
+        "api",
+        "-X",
+        "PATCH",
+        f"repos/{repo}/releases/{data['id']}",
+        "-f",
+        f"name=Latest · {head[:7]}",
+        "-f",
+        f"body={release_notes(repo, head, summary)}",
+        "--jq",
+        ".id",
+    )
     print(f"Published {len(packages)} packages to release {TAG} ({head[:7]}).")
 
 
