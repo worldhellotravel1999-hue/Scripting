@@ -1,4 +1,5 @@
 import { fetch } from "scripting"
+import { safeTimeout } from "./guarded"
 
 /** 历史版本条目 */
 export type AppVersionEntry = {
@@ -260,7 +261,7 @@ export async function fetchAppVersions(appid: string): Promise<AppVersionEntry[]
 
   const withTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T> =>
     new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new VersionQueryAborted("版本源响应超时")), ms)
+      const timer = safeTimeout(() => reject(new VersionQueryAborted("版本源响应超时")), ms)
       promise.then(
         value => { clearTimeout(timer); resolve(value) },
         error => { clearTimeout(timer); reject(error) },
@@ -303,7 +304,7 @@ export async function fetchAppVersions(appid: string): Promise<AppVersionEntry[]
         (outcome: AttemptOutcome) => outcome,
         () => null,
       ),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), VERSION_COLLECT_WINDOW_MS)),
+      new Promise<null>((resolve) => { safeTimeout(() => resolve(null), VERSION_COLLECT_WINDOW_MS) }),
     ])
     if (otherArrived && otherArrived.entries.length) collected.push(otherArrived.entries)
 

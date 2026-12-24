@@ -1179,6 +1179,109 @@ function writeChunk(file: Uint8Array, offset: number, type: string, data: Uint8A
   dv.setUint32(offset + 8 + data.length, crc32(file.subarray(offset + 4, offset + 8 + data.length), 4 + data.length))
 }
 
+/**
+ * 直写 PNG 编码器：把像素行（前置 filter 字节 0）直接写进最终文件缓冲里
+ * zlib 存储块的数据区，不再先拼 rawScan、再复制进 idat、再复制进 file。
+ * 存储块大小（65535）、IHDR/IDAT/IEND 顺序、Adler32 与 CRC32 算法均与
+ * zlibStored + encodePNG 完全一致，产出 PNG 逐字节相同。
+ */
+const DIRECT_ZLIB_BLOCK = 65535
+const DIRECT_FILTER_ZERO = new Uint8Array(1)
+
+function createDirectPNGBuilder(width: number, height: number) {
+  const rowBytes = width * 4
+  const rawLen = (rowBytes + 1) * height
+  const MAX = DIRECT_ZLIB_BLOCK
+  const blocks = Math.max(1, Math.ceil(rawLen / MAX))
+  const idatLength = 2 + blocks * 5 + rawLen + 4
+  const file = new Uint8Array(8 + (12 + 13) + (12 + idatLength) + 12)
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10]
+  for (let i = 0; i < 8; i++) file[i] = sig[i]
+  const ihdr = new Uint8Array(13)
+  const idv = new DataView(ihdr.buffer)
+  idv.setUint32(0, width)
+  idv.setUint32(4, height)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  writeChunk(file, 8, "IHDR", ihdr)
+
+  const idatChunkOffset = 8 + 12 + 13
+  const dv = new DataView(file.buffer, file.byteOffset)
+  dv.setUint32(idatChunkOffset, idatLength)
+  file[idatChunkOffset + 4] = 73 // I
+  file[idatChunkOffset + 5] = 68 // D
+  file[idatChunkOffset + 6] = 65 // A
+  file[idatChunkOffset + 7] = 84 // T
+
+  const zlibStart = idatChunkOffset + 8
+  file[zlibStart] = 0x78
+  file[zlibStart + 1] = 0x01
+  for (let i = 0; i < blocks; i++) {
+    const start = i * MAX
+    const len = Math.min(MAX, rawLen - start)
+    const o = zlibStart + 2 + i * (MAX + 5)
+    file[o] = i === blocks - 1 ? 1 : 0
+    file[o + 1] = len & 0xff
+    file[o + 2] = (len >>> 8) & 0xff
+    file[o + 3] = ~len & 0xff
+    file[o + 4] = (~len >>> 8) & 0xff
+  }
+
+  const writeRawSpan = (rawOffset: number, src: Uint8Array) => {
+    let srcPos = 0
+    let remaining = src.length
+    while (remaining > 0) {
+      const blockIndex = Math.floor(rawOffset / MAX)
+      const inBlock = rawOffset - blockIndex * MAX
+      const room = MAX - inBlock
+      const n = remaining < room ? remaining : room
+      // zlib 数据区第 0 字节在 zlibStart+7，每跨一个 65535 字节数据块多跳 5 字节块头
+      const dstStart = zlibStart + 7 + blockIndex * (MAX + 5) + inBlock
+      file.set(src.subarray(srcPos, srcPos + n), dstStart)
+      rawOffset += n
+      srcPos += n
+      remaining -= n
+    }
+    return rawOffset
+  }
+
+  let rawOffset = 0
+  const writeRow = (px: Uint8Array, y: number) => {
+    rawOffset = writeRawSpan(rawOffset, DIRECT_FILTER_ZERO)
+    rawOffset = writeRawSpan(rawOffset, px.subarray(y * rowBytes, (y + 1) * rowBytes))
+  }
+
+  const finish = (): Uint8Array => {
+    // Adler32 对各块连续数据段累加，与对整段 rawScan 顺序累加严格等价
+    let a = 1
+    let s = 0
+    for (let i = 0; i < blocks; i++) {
+      const start = i * MAX
+      const len = Math.min(MAX, rawLen - start)
+      const dataStart = zlibStart + 7 + i * (MAX + 5)
+      for (let k = 0; k < len; k++) {
+        a = (a + file[dataStart + k]) % 65521
+        s = (s + a) % 65521
+      }
+    }
+    const ad = ((s << 16) | a) >>> 0
+    const adPos = zlibStart + 2 + blocks * 5 + rawLen
+    file[adPos] = (ad >>> 24) & 0xff
+    file[adPos + 1] = (ad >>> 16) & 0xff
+    file[adPos + 2] = (ad >>> 8) & 0xff
+    file[adPos + 3] = ad & 0xff
+    dv.setUint32(
+      idatChunkOffset + 8 + idatLength,
+      crc32(file.subarray(idatChunkOffset + 4, idatChunkOffset + 8 + idatLength), 4 + idatLength),
+    )
+    const iendOffset = idatChunkOffset + 12 + idatLength
+    writeChunk(file, iendOffset, "IEND", DIRECT_FILTER_ZERO.subarray(0, 0))
+    return file
+  }
+
+  return { writeRow, finish }
+}
+
 /** 扫描线（已含每行 filter 字节）→ PNG 文件字节 */
 function encodePNG(width: number, height: number, rawScan: Uint8Array) {
   const idat = zlibStored(rawScan)
@@ -1601,37 +1704,12 @@ async function renderDarkIconNow(
   // 每次渲染都在原始像素上重做（微调参数会反复渲染）
   const px = plan.orig.slice()
   // 底色基准亮度：取画布最外圈不透明像素的平均亮度（正常情况下那圈就是底色）。
-  // 用来把「比底色明显更暗」的投影/深色主体护下来，不让它们被当成底色压掉
-  {
-    const o = plan.orig
-    const w = width
-    const h = height
-    let sum = 0
-    let sumR = 0
-    let sumG = 0
-    let sumB = 0
-    let cnt = 0
-    const take = (p: number) => {
-      if (o[p + 3] < 128) return
-      sum += 0.299 * o[p] + 0.587 * o[p + 1] + 0.114 * o[p + 2]
-      sumR += o[p]
-      sumG += o[p + 1]
-      sumB += o[p + 2]
-      cnt++
-    }
-    for (let x = 0; x < w; x++) {
-      take(x * 4)
-      take(((h - 1) * w + x) * 4)
-    }
-    for (let y = 0; y < h; y++) {
-      take(y * w * 4)
-      take((y * w + w - 1) * 4)
-    }
-    _bgRefLum = cnt > 0 ? sum / cnt : 0
-    _bgRefR = cnt > 0 ? Math.round(sumR / cnt) : -1
-    _bgRefG = cnt > 0 ? Math.round(sumG / cnt) : -1
-    _bgRefB = cnt > 0 ? Math.round(sumB / cnt) : -1
-  }
+  // 只与 plan.orig 有关，按 plan 缓存；每次渲染仍完整恢复模块级变量，避免跨 plan 污染。
+  const geometry = geometryForPlan(plan)
+  _bgRefLum = geometry.bgRefLum
+  _bgRefR = geometry.bgRefR
+  _bgRefG = geometry.bgRefG
+  _bgRefB = geometry.bgRefB
   // 「外圈刷黑」：图案保持原样、不换色，所以把「补图案色」用的参考色改回底色本身 ——
   // 这样被刷黑又不与外界连通的封闭底色块（图案内部的镂空）会还原成原来的底色，而不是被染成别的颜色
   if (_swapKeepArt) {
@@ -1639,21 +1717,28 @@ async function renderDarkIconNow(
     _swapFgG = _bgRefG >= 0 ? _bgRefG : SWAP_BG
     _swapFgB = _bgRefB >= 0 ? _bgRefB : SWAP_BG
   }
-  // 「外圈刷黑」：算出「从画布四边沿底色泛洪」得到的外圈底色图 —— 只有它（和底色掩码）内的像素
-  // 才允许被刷黑，图案内部一个像素都不动（所以图案边缘不会被权重混合压暗成黑环）
+  // 「外圈刷黑」：外圈底色泛洪图与亮色主体保护图同样只依赖 plan.orig，按需懒算并缓存。
   if (_swapKeepArt) {
-    _bgReach = reachFromEdge(
-      plan.orig,
-      width,
-      height,
-      BGBLACK_STEP,
-      _bgRefR >= 0 ? _bgRefR : 255,
-      _bgRefG >= 0 ? _bgRefG : 255,
-      _bgRefB >= 0 ? _bgRefB : 255,
-      BGBLACK_TOL,
-    )
-    // 主体保护：亮色连通块里不贴画布边的那些（图案）绝不刷黑
-    _bgProtect = buildBrightProtect(plan.orig, width, height)
+    if (!geometry.reachReady) {
+      geometry.reach = reachFromEdge(
+        plan.orig,
+        width,
+        height,
+        BGBLACK_STEP,
+        _bgRefR >= 0 ? _bgRefR : 255,
+        _bgRefG >= 0 ? _bgRefG : 255,
+        _bgRefB >= 0 ? _bgRefB : 255,
+        BGBLACK_TOL,
+      )
+      geometry.reachReady = true
+    }
+    if (!geometry.protectReady) {
+      // 主体保护：亮色连通块里不贴画布边的那些（图案）绝不刷黑
+      geometry.protect = buildBrightProtect(plan.orig, width, height)
+      geometry.protectReady = true
+    }
+    _bgReach = geometry.reach
+    _bgProtect = geometry.protect
   }
   if (plan.lut) {
     // 区域生长：把与四边平滑连通的整块区域（含渐变远端）都算底色
@@ -1671,17 +1756,14 @@ async function renderDarkIconNow(
     // 「外圈刷黑」不用它：内部像素压根没被刷黑，跑它反而会把封闭底色块从原色改成「参考底色」（差十几级）
     if (_swap && !_swapKeepArt) fillEnclosedBg(px, width, height)
   }
-  // 拼扫描线（每行前面一个 filter 字节 0 = None）
-  const rowBytes = width * 4
-  const rowStride = rowBytes + 1
-  const rawScan = new Uint8Array(rowStride * height)
+  // 直接写入最终 PNG 缓冲（每行前面一个 filter 字节 0 = None）
+  const pngBuilder = createDirectPNGBuilder(width, height)
   const heavy2 = Math.max(width, height) > 640
   const band2 = heavy2 ? Math.max(8, Math.ceil(height / 8)) : height
   for (let y = 0; y < height; y += band2) {
     const y1 = Math.min(y + band2, height)
     for (let r = y; r < y1; r++) {
-      rawScan[r * rowStride] = 0
-      rawScan.set(px.subarray(r * rowBytes, r * rowBytes + rowBytes), r * rowStride + 1)
+      pngBuilder.writeRow(px, r)
     }
     onProgress?.(0.8 + (0.18 * y1) / height)
     if (heavy2) await yieldFrame()
@@ -1689,13 +1771,67 @@ async function renderDarkIconNow(
   onProgress?.(0.99)
   let img: UIImage | null = null
   try {
-    const data = Data.fromUint8Array(encodePNG(width, height, rawScan))
+    const data = Data.fromUint8Array(pngBuilder.finish())
     img = data ? UIImage.fromData(data) : null
   } catch {
     img = null
   }
   onProgress?.(1)
   return img
+}
+
+/** 与微调参数无关的几何数据：按 DarkIconPlan 对象缓存，不改动公开的 DarkIconPlan 类型。 */
+type DarkIconGeometry = {
+  bgRefLum: number
+  bgRefR: number
+  bgRefG: number
+  bgRefB: number
+  reach: Uint8Array | null
+  protect: Uint8Array | null
+  reachReady: boolean
+  protectReady: boolean
+}
+const planGeometryCache = new WeakMap<DarkIconPlan, DarkIconGeometry>()
+
+function geometryForPlan(plan: DarkIconPlan): DarkIconGeometry {
+  const existing = planGeometryCache.get(plan)
+  if (existing) return existing
+  const o = plan.orig
+  const w = plan.width
+  const h = plan.height
+  let sum = 0
+  let sumR = 0
+  let sumG = 0
+  let sumB = 0
+  let cnt = 0
+  const take = (p: number) => {
+    if (o[p + 3] < 128) return
+    sum += 0.299 * o[p] + 0.587 * o[p + 1] + 0.114 * o[p + 2]
+    sumR += o[p]
+    sumG += o[p + 1]
+    sumB += o[p + 2]
+    cnt++
+  }
+  for (let x = 0; x < w; x++) {
+    take(x * 4)
+    take(((h - 1) * w + x) * 4)
+  }
+  for (let y = 0; y < h; y++) {
+    take(y * w * 4)
+    take((y * w + w - 1) * 4)
+  }
+  const created: DarkIconGeometry = {
+    bgRefLum: cnt > 0 ? sum / cnt : 0,
+    bgRefR: cnt > 0 ? Math.round(sumR / cnt) : -1,
+    bgRefG: cnt > 0 ? Math.round(sumG / cnt) : -1,
+    bgRefB: cnt > 0 ? Math.round(sumB / cnt) : -1,
+    reach: null,
+    protect: null,
+    reachReady: false,
+    protectReady: false,
+  }
+  planGeometryCache.set(plan, created)
+  return created
 }
 
 /** 串行入口：排队到上一个渲染之后，内部状态不会交叉污染 */

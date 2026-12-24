@@ -21,6 +21,86 @@ const MAX_BATCH_PARTS = 4
 const CACHE_TTL = 30 * 60 * 1000
 const CACHE_LIMIT = 80
 const GOOGLE_CONCURRENCY = 6
+/** 流式进度最小回报间隔：首片立即上屏，后续合并，收尾仍回报一次完整译文。 */
+const PROGRESS_THROTTLE_MS = 70
+/** 谷歌组错位退回逐行时的组内并发度；全局谷歌请求另由信号量封顶 ≤6。 */
+const GOOGLE_FALLBACK_GROUP_CONCURRENCY = 4
+/**
+ * 轻量信号量：槽位在唤醒等待者时直接移交（不先减计数再让等待者加），
+ * 避免同步插入的新任务与微任务里的等待者同时抢同一个空位导致超限。
+ */
+function createSemaphore(limit: number) {
+  let active = 0
+  const waiters: Array<() => void> = []
+  async function run<T>(task: () => Promise<T>): Promise<T> {
+    if (active >= limit) {
+      await new Promise<void>((resolve) => { waiters.push(resolve) })
+    } else {
+      active += 1
+    }
+    try {
+      return await task()
+    } finally {
+      const next = waiters.shift()
+      if (next) next()
+      else active -= 1
+    }
+  }
+  return { run }
+}
+
+/**
+ * 节流进度回报器：单调值由调用方维护，这里只负责「首次立即、窗口内合并」。
+ * stop() 后任何迟到任务或尾随定时器都不会再触发回调；最终完整译文由外层统一回报。
+ */
+function createProgressReporter(
+  onProgress?: (value: string) => void,
+  throttleMs = PROGRESS_THROTTLE_MS,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let pendingValue = ""
+  let lastValue = ""
+  let lastEmitAt = 0
+  let stopped = false
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      try { clearTimeout(timer) } catch {}
+      timer = undefined
+    }
+  }
+  const emitNow = (value: string) => {
+    if (!value || value === lastValue) return
+    lastValue = value
+    lastEmitAt = Date.now()
+    try { onProgress?.(value) } catch {}
+  }
+  const report = (value: string) => {
+    if (stopped || !value || value === lastValue) return
+    const elapsed = Date.now() - lastEmitAt
+    if (lastEmitAt === 0 || elapsed >= throttleMs) {
+      clearTimer()
+      pendingValue = ""
+      emitNow(value)
+      return
+    }
+    pendingValue = value
+    if (timer !== undefined) return
+    const delay = Math.max(1, throttleMs - elapsed)
+    timer = safeTimeout(() => {
+      timer = undefined
+      if (stopped) return
+      const next = pendingValue
+      pendingValue = ""
+      if (next) emitNow(next)
+    }, delay)
+  }
+  const stop = () => {
+    stopped = true
+    pendingValue = ""
+    clearTimer()
+  }
+  return { report, stop }
+}
 /**
  * 谷歌快路径整体限时：多分片长文本弱网下不再逐片叠加等待。
  * 单个分片本身已有 2 秒超时，断网时第一轮就会失败；这里的整体上限只是
@@ -163,7 +243,9 @@ async function runGoogleFastPath(
   const results: string[] = new Array(partsCount).fill("")
   const failures: unknown[] = []
   let nextIndex = 0
-  let lastProgress = ""
+  let donePrefix = 0
+  let prefixText = ""
+  const progress = createProgressReporter(onProgress)
   const controller = new AbortController()
   const cancelFromParent = () => controller.abort(parentSignal?.reason)
   if (parentSignal?.aborted) cancelFromParent()
@@ -180,7 +262,7 @@ async function runGoogleFastPath(
       // 定时器回调里的同步异常会终止整个脚本，绝不能让轮询路径裸抛。
       return
     }
-    if (!controller.signal.aborted) cancellationCheck = setTimeout(checkCancellation, 100)
+    if (!controller.signal.aborted) cancellationCheck = safeTimeout(checkCancellation, 100)
   }
   if (typeof request.isCancelled === "function") checkCancellation()
   const worker = async () => {
@@ -191,14 +273,13 @@ async function runGoogleFastPath(
       try {
         results[index] = await translateGoogleChunk(parts[index], sourceLanguage, request.targetLanguageCode, controller.signal)
         throwIfCancelled(request)
-        // 以「第一个连续完成前缀」汇报进度，乱序完成的片段不重复渲染。
-        let done = 0
-        while (done < partsCount && results[done]) done += 1
-        const partial = results.slice(0, done).join("")
-        if (partial && partial !== lastProgress) {
-          lastProgress = partial
-          onProgress?.(partial)
+        // 以「第一个连续完成前缀」汇报进度：游标只前进不回头，
+        // 每次只把新落定的那段拼到前缀串上，不再 slice(0, done).join("")。
+        while (donePrefix < partsCount && results[donePrefix]) {
+          prefixText += results[donePrefix]
+          donePrefix += 1
         }
+        if (donePrefix > 0) progress.report(prefixText)
       } catch (error) {
         if (request.isCancelled?.() || controller.signal.aborted) throw error
         failures.push(error)
@@ -214,10 +295,14 @@ async function runGoogleFastPath(
     await Promise.race([
       Promise.all(Array.from({ length: Math.min(GOOGLE_CONCURRENCY, partsCount) }, worker)),
       new Promise<never>((_, reject) => {
-        fastPathTimer = setTimeout(() => {
+        fastPathTimer = safeTimeout(() => {
           const error = new Error("Google 翻译请求超时。")
-          controller.abort(error)
-          reject(error)
+          try {
+            controller.abort(error)
+          } finally {
+            // abort 若意外同步抛错，也必须保证 reject 执行，否则竞速可能挂起。
+            reject(error)
+          }
         }, timeoutMs)
       }),
     ])
@@ -234,6 +319,7 @@ async function runGoogleFastPath(
     }
     throw error
   } finally {
+    progress.stop()
     if (fastPathTimer !== undefined) clearTimeout(fastPathTimer)
     if (cancellationCheck !== undefined) clearTimeout(cancellationCheck)
     parentSignal?.removeEventListener("abort", cancelFromParent)
@@ -548,12 +634,16 @@ async function runDistributedSystemEngine(
   let stopped = false
   let installedAvailable = request.preferInstalled === true && request.sourceLanguageCode !== "auto"
   const lanes = Math.min(SYSTEM_DISTRIBUTED_LANES, parts.length)
+  let reportedEnd = 0
+  let reportedText = ""
 
   const reportProgress = () => {
-    let end = 0
+    let end = reportedEnd
     while (end < parts.length && results[end]) end += 1
-    if (end > 0) {
-      try { onProgress?.(results.slice(0, end).join("")) } catch {}
+    if (end > reportedEnd) {
+      for (let i = reportedEnd; i < end; i += 1) reportedText += results[i]
+      reportedEnd = end
+      try { onProgress?.(reportedText) } catch {}
     }
   }
 
@@ -625,6 +715,7 @@ async function runInstalledOnlyEngine(
   }
   const parts = splitTranslationText(request.sourceText)
   const values: string[] = []
+  let prefixText = ""
   for (const part of parts) {
     throwIfCancelled(request)
     let value = ""
@@ -643,7 +734,8 @@ async function runInstalledOnlyEngine(
     }
     if (!value) throw new InstalledTranslationUnavailableError("系统批量翻译返回了空译文。")
     values.push(value)
-    try { onProgress?.(values.join("")) } catch {}
+    prefixText += value
+    try { onProgress?.(prefixText) } catch {}
   }
   const combined = values.join("").trim()
   if (!combined) throw new InstalledTranslationUnavailableError("系统翻译没有返回可用译文。")
@@ -677,20 +769,10 @@ async function runSystemEngine(
     let lastError: unknown
 
     if (!useSequential) {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        throwIfCancelled(request)
-        try {
-          const value = await runSystemBatch(request, parts, translationHost)
-          throwIfCancelled(request)
-          if (!value) throw new Error("系统批量翻译没有返回可用译文。")
-          return value
-        } catch (error) {
-          throwIfCancelled(request)
-          if (error instanceof SystemTranslationWaitError) throw error
-          lastError = error
-          if (attempt === 1) break
-          await new Promise<void>((resolve) => setTimeout(resolve, 300))
-        }
+      try {
+        return await translateBatchWithRetry(request, parts, translationHost)
+      } catch (error) {
+        lastError = error
       }
     }
 
@@ -704,19 +786,24 @@ async function runSystemEngine(
       for (let index = 0; index < parts.length; index += groupSize) {
         groups.push(parts.slice(index, index + groupSize))
       }
+      let prefixText = ""
       for (const group of groups) {
         throwIfCancelled(request)
         try {
-          translated.push(await translateGroupWithBatchRetry(request, group, translationHost))
-          onProgress?.(translated.join(""))
+          const groupValue = await translateGroupWithBatchRetry(request, group, translationHost)
+          translated.push(groupValue)
+          prefixText += groupValue
+          onProgress?.(prefixText)
         } catch (groupError) {
           throwIfCancelled(request)
           if (groupError instanceof SystemTranslationWaitError) throw groupError
           // 该批整体失败：逐片回退（含对半重试），尽量保住已完成内容。
           for (const part of group) {
             throwIfCancelled(request)
-            translated.push(await translatePartWithFallback(request, part, translationHost))
-            onProgress?.(translated.join(""))
+            const partValue = await translatePartWithFallback(request, part, translationHost)
+            translated.push(partValue)
+            prefixText += partValue
+            onProgress?.(prefixText)
           }
         }
       }
@@ -850,13 +937,18 @@ export async function translateText(text: string, options: TranslateTextOptions 
           if (panelFinished) return
           try { options.onProgress?.(value) } catch {}
         }).then((value): RaceResult => ({ value, engine: "system" }))
-        const winner = await firstSuccess([
-          { engine: "google", task: pending.then((result) => result.value) },
-          { engine: "system", task: systemTask.then((result) => result.value) },
-        ])
-        throwIfCancelled(request)
-        panelFinished = true
-        return adopt(winner)
+        try {
+          const winner = await firstSuccess([
+            { engine: "google", task: pending.then((result) => result.value) },
+            { engine: "system", task: systemTask.then((result) => result.value) },
+          ])
+          throwIfCancelled(request)
+          panelFinished = true
+          return adopt(winner)
+        } finally {
+          // 无论成功、取消还是失败退出，落败系统的迟到进度一律不再上屏。
+          panelFinished = true
+        }
       }
       const result = await pending
       throwIfCancelled(request)
@@ -1006,20 +1098,11 @@ async function translateLinesWithSystem(
   targetLanguageCode: string,
   options: TranslateTextOptions,
 ): Promise<string[]> {
-  if (texts.length <= 8) {
-    try {
-      return await translateSystemChunkOnce(texts, sourceLanguageCode, targetLanguageCode, options)
-    } catch (error) {
-      if (error instanceof SystemTranslationWaitError) throw error
-      // 小批失败也继续逐行补救，避免一行异常丢掉整组结果。
-    }
-  }
-  if (texts.length > 8) {
-    try {
-      return await translateSystemChunkOnce(texts, sourceLanguageCode, targetLanguageCode, options)
-    } catch (error) {
-      if (error instanceof SystemTranslationWaitError) throw error
-    }
+  try {
+    return await translateSystemChunkOnce(texts, sourceLanguageCode, targetLanguageCode, options)
+  } catch (error) {
+    if (error instanceof SystemTranslationWaitError) throw error
+    // 整批失败：小批直接逐行补救，大批先按 8 行分组再逐行，避免一行异常丢掉整组结果。
   }
   const results = new Array<string>(texts.length).fill("")
   // 小批整组失败后直接逐行补救，避免再次重复发送同一整组。
@@ -1114,6 +1197,8 @@ export async function translateLines(
   })
 
   const results: Array<string | undefined> = sources.map(() => undefined)
+  // 每行解析一次的源语言直接复用到错位补翻、单行补翻与缓存键，避免同一原文重复跑原生语言识别。
+  const lineSources: string[] = sources.map(() => selectedSource)
   const pending: number[] = []
   // 相同（原文 + 源语言）行去重：截图里重复按钮/标签只翻一次，结果回填所有同文行。
   const duplicates = new Map<number, number[]>()
@@ -1124,6 +1209,7 @@ export async function translateLines(
       return
     }
     const source = resolveSource(line)
+    lineSources[index] = source
     if (source !== "auto" && source === targetLanguageCode) {
       results[index] = line
       return
@@ -1201,6 +1287,54 @@ export async function translateLines(
     let cursor = 0
     let googleRequestSucceeded = false
     let googleRequestFailed = false
+    // 组请求与错位逐行请求共用同一信号量：任何时刻在途谷歌请求总数 ≤ GOOGLE_CONCURRENCY。
+    const googleSlots = createSemaphore(GOOGLE_CONCURRENCY)
+    const fetchGroupChunk = (text: string, source: string) => googleSlots.run(
+      () => translateGoogleChunk(text, source, targetLanguageCode),
+    )
+    // 单行超长时只需知道它最终用的引擎来计入「整轮有成功」，其余完全复用 translateText。
+    const translateOversizeLine = async (index: number, groupText: string) => {
+      let resolvedEngine: "google" | "system" = "google"
+      const value = (await translateText(groupText, {
+        ...options,
+        onEngineResolved: (info) => {
+          resolvedEngine = info.engine
+          if (info.engine === "google") googleRequestSucceeded = true
+          try { options.onEngineResolved?.(info) } catch {}
+        },
+      })).replace(/\s*\n+\s*/g, " ").trim()
+      // Empty output must stay pending so the system stage can retry it.
+      if (value) commit(index, value, lineSources[index], resolvedEngine)
+    }
+    // 错位组内逐行有界并发：每行独立结算，成功即提交，失败/空结果留 pending 给系统补翻。
+    const fallbackGroupLines = async (indices: number[]) => {
+      let lineCursor = 0
+      const lineWorker = async () => {
+        while (true) {
+          throwIfCancelled(options)
+          const position = lineCursor
+          lineCursor += 1
+          if (position >= indices.length) return
+          const index = indices[position]
+          if (filled.has(index)) continue
+          const lineSource = lineSources[index]
+          try {
+            const translated = (await googleSlots.run(
+              () => translateGoogleChunk(sources[index], lineSource, targetLanguageCode),
+            )).replace(/\s*\n+\s*/g, " ").trim()
+            throwIfCancelled(options)
+            if (translated) {
+              googleRequestSucceeded = true
+              commit(index, translated, lineSource, "google")
+            }
+          } catch (error) {
+            if (options.isCancelled?.()) throw error
+          }
+        }
+      }
+      const lanes = Math.min(GOOGLE_FALLBACK_GROUP_CONCURRENCY, indices.length)
+      await Promise.all(Array.from({ length: lanes }, () => lineWorker()))
+    }
     const worker = async () => {
       while (true) {
         const group = groups[cursor]
@@ -1209,25 +1343,13 @@ export async function translateLines(
         throwIfCancelled(options)
         try {
           if (group.oversize) {
-            // 单行超长：translateText 自带分片与双引擎竞速，不重复造轮子。
-            // 需要知道它最终用的引擎：否则本行由 Google 成功翻译时不会
-            // 计入「整轮有成功」，仍可能被其它组的失败误判为全网不可用。
-            let resolvedEngine: "google" | "system" = "google"
-            const value = (await translateText(group.text, {
-              ...options,
-              onEngineResolved: (info) => {
-                resolvedEngine = info.engine
-                if (info.engine === "google") googleRequestSucceeded = true
-                try { options.onEngineResolved?.(info) } catch {}
-              },
-            })).replace(/\s*\n+\s*/g, " ").trim()
-            const index = group.indices[0]
-            // Empty output must stay pending so the system stage can retry it.
-            if (value) commit(index, value, resolveSource(group.text), resolvedEngine)
+            await translateOversizeLine(group.indices[0], group.text)
             continue
           }
-          const source = resolveSource(group.text)
-          const value = (await translateGoogleChunk(group.text, source, targetLanguageCode)).trim()
+          const source = group.indices.length === 1
+            ? lineSources[group.indices[0]]
+            : resolveSource(group.text)
+          const value = (await fetchGroupChunk(group.text, source)).trim()
           const aligned = alignGooglePieces(value.split("\n"), group.indices.length)
           if (aligned.length) {
             // Empty pieces stay pending so the system stage can retry them.
@@ -1240,28 +1362,9 @@ export async function translateLines(
             })
             if (committed) googleRequestSucceeded = true
           } else {
-            // 换行数对不上：该组退回逐行请求，行与行一一对应优先于请求数。
-            // 2026-10-19 修复：旧实现用 Promise.all，任何一行失败都会让整组
-            // 抛错、一行都不提交（而其它组可能已经填完，页面就停在「前一半」）。
-            // 现在逐行独立结算：成功的行立刻提交，失败的行留给系统批量补。
-            const settled: Array<{ index: number; lineSource: string; line: string }> = []
-            for (const index of group.indices) {
-              if (filled.has(index)) continue
-              const lineSource = resolveSource(sources[index])
-              try {
-                const translated = (await translateGoogleChunk(
-                  sources[index], lineSource, targetLanguageCode,
-                )).replace(/\s*\n+\s*/g, " ").trim()
-                if (translated) googleRequestSucceeded = true
-                settled.push({ index, lineSource, line: translated })
-              } catch (error) {
-                if (options.isCancelled?.()) throw error
-                settled.push({ index, lineSource, line: "" })
-              }
-            }
-            settled.forEach((item) => {
-              if (item.line) commit(item.index, item.line, item.lineSource, "google")
-            })
+            // 换行数对不上：该组退回有界并发逐行请求（受共享 googleSlots ≤6 约束），
+            // 行与行一一对应优先于请求数；单行失败不拖垮其它行，留给系统批量补。
+            await fallbackGroupLines(group.indices)
           }
         } catch (error) {
           if (options.isCancelled?.()) throw error
@@ -1282,7 +1385,7 @@ export async function translateLines(
       // 谷歌先手窗口：健康网络在窗口内就把所有行填完，立即清定时器并跳过原生会话。
       await new Promise<void>((resolve) => {
         wakeHeadStart = resolve
-        headStartTimer = setTimeout(() => {
+        headStartTimer = safeTimeout(() => {
           headStartTimer = undefined
           wakeHeadStart = undefined
           resolve()
@@ -1312,11 +1415,12 @@ export async function translateLines(
         if (filled.has(index)) continue
         throwIfCancelled(options)
         try {
+          const retrySource = lineSources[index]
           const retry = await translateLinesWithSystem(
-            [sources[index]], resolveSource(sources[index]), targetLanguageCode, options,
+            [sources[index]], retrySource, targetLanguageCode, options,
           )
           const value = (retry[0] ?? "").trim()
-          if (value) commit(index, value, resolveSource(sources[index]), "system")
+          if (value) commit(index, value, retrySource, "system")
         } catch (error) {
           if (options.isCancelled?.()) throw error
           if (error instanceof SystemTranslationWaitError) throw error

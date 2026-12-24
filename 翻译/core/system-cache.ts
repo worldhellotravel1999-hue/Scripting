@@ -148,7 +148,11 @@ export function queueSystemTranslationCache(
   }
 }
 
-/** 同步落定所有排队条目（读取前 / 页面收尾）。异常静默，缓存失败不影响翻译。 */
+/**
+ * 同步落定所有排队条目（读取前 / 页面收尾）。整批只在内存里合并一次、
+ * prune 一次、Storage.set 一次（同 key 后写覆盖先写，与逐条落盘最终值一致），
+ * 不再每条都重复读写最多 512KB JSON。异常静默，缓存失败不影响翻译。
+ */
 export function flushSystemTranslationCache(): void {
   if (flushTimer !== undefined) {
     try { clearTimeout(flushTimer) } catch {}
@@ -156,9 +160,29 @@ export function flushSystemTranslationCache(): void {
   }
   if (!pending.length) return
   const batch = pending.splice(0, pending.length)
-  for (const item of batch) {
-    try {
-      writeSystemTranslationCache(item.text, item.source, item.target, item.value, item.engine)
-    } catch {}
-  }
+  try {
+    const store = readStore()
+    let merged = false
+    for (const item of batch) {
+      try {
+        const sourceText = String(item.text || "").trim()
+        const translated = String(item.value || "").trim()
+        if (!sourceText || !translated || translated === sourceText) continue
+        const entry: SystemCacheEntry = {
+          at: Date.now(),
+          text: sourceText,
+          source: item.source,
+          target: item.target,
+          value: translated,
+          ...(item.engine ? { engine: item.engine } : {}),
+        }
+        if (JSON.stringify(entry).length > ENTRY_LIMIT_BYTES) continue
+        store[cacheKey(sourceText, item.source, item.target)] = entry
+        merged = true
+      } catch {}
+    }
+    if (!merged) return
+    prune(store)
+    Storage.set(STORAGE_KEY, store, { shared: true })
+  } catch {}
 }

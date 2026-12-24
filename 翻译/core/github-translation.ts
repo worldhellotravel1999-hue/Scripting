@@ -8,6 +8,7 @@ import {
 } from "./google_engine"
 import type { PreparedGitHubPage, GitHubTextGroup } from "./github-page"
 import type { GitHubReleaseInfo } from "./github"
+import { safeTimeout } from "./guarded"
 
 /**
  * GitHub Release / README 的正文按「块内连续文本节点」分组翻译。
@@ -377,7 +378,7 @@ export async function translateGitHubPage(
       if (isCancelled()) throw new Error("翻译任务已取消。")
       const chunk = missing.slice(offset, offset + FALLBACK_CHUNK)
       let timedOut = false
-      const timer = setTimeout(() => { timedOut = true }, FALLBACK_TIMEOUT_MS)
+      const timer = safeTimeout(() => { timedOut = true }, FALLBACK_TIMEOUT_MS)
       try {
         const values = await translateLines(
           chunk.map((index) => prepared.segments[index].text),

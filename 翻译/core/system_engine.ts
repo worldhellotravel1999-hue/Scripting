@@ -1,4 +1,5 @@
 import type { TranslationRequest, TranslationResult } from "./types"
+import { safeTimeout } from "./guarded"
 
 type SystemRequestWaiter = {
   wake: () => void
@@ -70,11 +71,13 @@ function observeSystemRequest<T>(task: Promise<T>, isCancelled?: () => boolean):
       } else if (Date.now() >= deadline) {
         finish(new SystemTranslationWaitError("系统翻译等待超时。请确认语言提示或下载已完成，再点重试；仍无响应时请关闭并重新打开翻译页面。"))
       } else {
-        timer = setTimeout(check, 200)
+        timer = safeTimeout(check, 200)
       }
     }
     task.then((value) => {
-      if (isCancelled?.()) finish(new SystemTranslationWaitError("翻译任务已取消。"))
+      let cancelled = false
+      try { cancelled = isCancelled?.() === true } catch { cancelled = false }
+      if (cancelled) finish(new SystemTranslationWaitError("翻译任务已取消。"))
       else finish(undefined, value)
     }, (error) => finish(error ?? new Error("系统翻译失败。")))
     check()

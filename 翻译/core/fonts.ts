@@ -1,5 +1,6 @@
 import { useEffect, useState } from "scripting"
 import { inspectFontDirectory } from "./font-file"
+import { guard } from "./guarded"
 
 export type FontRole = "source" | "target"
 export type ImportedFont = {
@@ -40,6 +41,8 @@ const listeners = new Set<(settings: FontSettings) => void>()
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 let cachedSettings: FontSettings | undefined
 let lastSettingsFingerprint: string | undefined
+/** 上次直接从磁盘成功 decode 的文件原始 JSON 串；未命中文件路径时为 undefined。 */
+let lastLoadedFileRaw: string | undefined
 let importing = false
 
 function fontDirectory(): string {
@@ -78,9 +81,15 @@ function decodeSettings(value: unknown): FontSettings {
 
 function loadFromDisk(): FontSettings {
   const path = `${FileManager.appGroupDocumentsDirectory}/${SETTINGS_FILENAME}`
+  lastLoadedFileRaw = undefined
   try {
     if (FileManager.isFileSync(path)) {
-      try { return decodeSettings(JSON.parse(FileManager.readAsStringSync(path))) } catch {}
+      try {
+        const raw = FileManager.readAsStringSync(path)
+        const settings = decodeSettings(JSON.parse(raw))
+        lastLoadedFileRaw = raw
+        return settings
+      } catch {}
     }
     const legacy = Storage.get<unknown>(STORAGE_KEY, STORAGE_OPTIONS)
     const settings = decodeSettings(legacy)
@@ -111,10 +120,10 @@ function commit(settings: FontSettings): void {
     target: settings.target?.id ?? null,
     fonts: settings.fonts,
   }
+  const json = JSON.stringify(stored)
   try {
     const path = `${FileManager.appGroupDocumentsDirectory}/${SETTINGS_FILENAME}`
     const temporary = `${path}.tmp`
-    const json = JSON.stringify(stored)
     // 主界面和分享/App Store 扩展会同时轮询这份快照；直接覆盖时，
     // 另一个进程可能正好读到半截 JSON 而短暂退回系统字体。
     // 先写同目录临时文件，再用 rename 原子替换。
@@ -136,6 +145,7 @@ function commit(settings: FontSettings): void {
   try { Storage.set(STORAGE_KEY, stored, STORAGE_OPTIONS) } catch {}
   const committed = decodeSettings(stored)
   cachedSettings = committed
+  lastLoadedFileRaw = json
   lastSettingsFingerprint = settingsFingerprint(committed)
   for (const listener of Array.from(listeners)) {
     try { listener(committed) } catch {}
@@ -146,7 +156,19 @@ function settingsFingerprint(settings: FontSettings): string {
   return JSON.stringify({ source: settings.source?.id ?? null, target: settings.target?.id ?? null, fonts: settings.fonts, error: settings.error ?? null })
 }
 
+function settingsFilePath(): string {
+  return `${FileManager.appGroupDocumentsDirectory}/${SETTINGS_FILENAME}`
+}
+
 function refreshSettings(): void {
+  // 先用实际读到的文件原始 JSON 串短路：内容没变就不做 JSON.parse / decode / stringify。
+  // 不用 mtime/size 代替内容，避免同大小改写或原子 rename 时间戳精度造成漏刷。
+  let currentRaw: string | null = null
+  try {
+    const path = settingsFilePath()
+    if (FileManager.isFileSync(path)) currentRaw = FileManager.readAsStringSync(path)
+  } catch { currentRaw = null }
+  if (currentRaw !== null && lastLoadedFileRaw !== undefined && currentRaw === lastLoadedFileRaw) return
   let settings: FontSettings
   try { settings = loadFresh() }
   catch { return }
@@ -161,8 +183,9 @@ function refreshSettings(): void {
 function startSettingsRefresh(): void {
   if (refreshTimer !== undefined) return
   lastSettingsFingerprint = undefined
+  lastLoadedFileRaw = undefined
   refreshSettings()
-  refreshTimer = setInterval(refreshSettings, 1200)
+  refreshTimer = setInterval(guard(refreshSettings, "fontSettingsRefresh"), 1200)
 }
 
 function stopSettingsRefreshIfIdle(): void {
@@ -170,6 +193,7 @@ function stopSettingsRefreshIfIdle(): void {
   const timer = refreshTimer
   refreshTimer = undefined
   lastSettingsFingerprint = undefined
+  lastLoadedFileRaw = undefined
   if (timer !== undefined) clearInterval(timer)
 }
 

@@ -1,5 +1,6 @@
 import { AbortController, fetch, type AbortSignal } from "scripting"
 import { parseHTML } from "./linkedom"
+import { guard, safeTimeout } from "./guarded"
 import { getGitHubReadme } from "./github-readme"
 import { getGitHubProfile } from "./github-profile"
 import { encodeGitHubTagPath, githubAvatarURL, type GitHubReleaseIdentity } from "./github-url"
@@ -72,7 +73,10 @@ const GITHUB_HOST = "https://github.com"
 const FETCH_TIMEOUT = 20
 const ASSET_TIMEOUT = 10
 const LATEST_TAG_TIMEOUT = 4
-const ASSET_WAIT_MS = 600
+/** tag 模式下 Atom 先手窗口：窗口内未返回则先用已并行的 Release 页面正文（仅传 onContent 时生效）。 */
+const TAG_ATOM_GRACE_MS = 900
+/** tag 模式正文已先行后，原子订阅源迟到/失败不再阻塞函数返回。 */
+const ATOM_LATE_WAIT_MS = 900
 
 function decodeXmlEntities(value: string) {
   return String(value || "").replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (whole, body: string) => {
@@ -380,8 +384,10 @@ function releaseFromPage(
   }
 }
 
-/** 资产区不是正文：最多等一小段；慢请求交给页面加载后的异步注入。 */
-function waitForAssets(promise: Promise<GitHubReleaseAsset[]>): Promise<GitHubReleaseAsset[]> {
+/**
+ * 保留旧调用（不传 onContent）时的短窗口等待；正文先行模式下不再同步等待资产。
+ */
+function waitForAssets(promise: Promise<GitHubReleaseAsset[]>, waitMs = 600): Promise<GitHubReleaseAsset[]> {
   return new Promise<GitHubReleaseAsset[]>((resolve) => {
     let settled = false
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -391,15 +397,25 @@ function waitForAssets(promise: Promise<GitHubReleaseAsset[]>): Promise<GitHubRe
       if (timer !== undefined) clearTimeout(timer)
       resolve(assets)
     }
-    timer = setTimeout(() => finish([]), ASSET_WAIT_MS)
+    timer = safeTimeout(guard(() => finish([])), waitMs)
     promise.then(finish, () => finish([]))
   })
 }
 
-export async function getGitHubRelease(identity: GitHubReleaseIdentity): Promise<GitHubReleaseInfo> {
+/**
+ * 读取 GitHub Release。
+ * 不传 onContent：保持原有返回语义（短等资产后一次性返回完整对象）。
+ * 传入 onContent：正文一到就先通过 onContent 交付（带指向真实资产请求的 assetsPromise），
+ * 资产晚到由调用方走 assetsPromise → __lingoAssets 补齐；函数返回时资产已尽力落定，
+ * 正文、标题、tag、缓存键与首次 onContent 交付保持一致。
+ */
+export async function getGitHubRelease(
+  identity: GitHubReleaseIdentity,
+  onContent?: (info: GitHubReleaseInfo) => void,
+): Promise<GitHubReleaseInfo> {
   if (identity.mode === "profile") {
     const profile = await getGitHubProfile(identity)
-    return {
+    const info: GitHubReleaseInfo = {
       kind: "profile",
       owner: identity.owner,
       repo: "",
@@ -412,13 +428,22 @@ export async function getGitHubRelease(identity: GitHubReleaseIdentity): Promise
       isLatest: false,
       assets: [],
     }
+    if (onContent) {
+      try { onContent(info) } catch {}
+    }
+    return info
   }
   if (identity.mode === "repository" || identity.mode === "readme") {
-    return getGitHubReadme(identity)
+    const info = await getGitHubReadme(identity)
+    if (onContent) {
+      try { onContent(info) } catch {}
+    }
+    return info
   }
 
   const owner = identity.owner
   const repo = identity.repo
+  const contentMode = typeof onContent === "function"
   const atomPromise = fetchAtom(owner, repo)
     .then(parseAtom)
     .catch(() => [] as AtomEntry[])
@@ -428,9 +453,47 @@ export async function getGitHubRelease(identity: GitHubReleaseIdentity): Promise
   // answer; failures are swallowed because it is an optional fallback.
   const pageController = new AbortController()
   const pagePromise = fetchReleasePage(identity, pageController.signal).catch(() => null)
-  const tagAssetPromise = identity.tag
-    ? fetchAssets(owner, repo, identity.tag)
-    : Promise.resolve([] as GitHubReleaseAsset[])
+  // 资产请求按 tag 缓存 Promise：同一 tag 全程只发起一次 fetchAssets，
+  // onContent 交付的对象与最终返回对象的 assetsPromise 严格是同一个 Promise。
+  const assetPromises = new Map<string, Promise<GitHubReleaseAsset[]>>()
+  const assetsForTag = (tag: string): Promise<GitHubReleaseAsset[]> => {
+    if (!tag) return Promise.resolve([] as GitHubReleaseAsset[])
+    const existing = assetPromises.get(tag)
+    if (existing) return existing
+    const created = fetchAssets(owner, repo, tag)
+    assetPromises.set(tag, created)
+    return created
+  }
+  if (identity.tag) assetsForTag(identity.tag)
+
+  let emittedContent = false
+  const emitContent = (info: GitHubReleaseInfo) => {
+    if (!contentMode || emittedContent || !onContent) return
+    emittedContent = true
+    try { onContent(info) } catch {}
+  }
+  // 正文就绪后立即交付（带真实资产 Promise），资产晚到由 __lingoAssets 补齐。
+  const emitPreview = (info: GitHubReleaseInfo, assetTag: string): GitHubReleaseInfo => {
+    const preview = { ...info, assets: [], assetsPromise: assetsForTag(assetTag) }
+    emitContent(preview)
+    return preview
+  }
+
+  const finishResult = async (
+    buildWithAssets: (assets: GitHubReleaseAsset[]) => GitHubReleaseInfo,
+    assetsPromise: Promise<GitHubReleaseAsset[]>,
+  ): Promise<GitHubReleaseInfo> => {
+    if (contentMode) {
+      // 正文已先行交付；这里仅尽力补齐返回值里的资产，不阻塞已上屏正文。
+      const assets = await waitForAssets(assetsPromise, ASSET_TIMEOUT * 1000)
+      const info = buildWithAssets(assets)
+      // 若正文一直未能提前产出，兜底交付一次；已交付过则不重复 emit（避免视图重建重翻）。
+      emitContent(info)
+      return info
+    }
+    const assets = await waitForAssets(assetsPromise)
+    return buildWithAssets(assets)
+  }
 
   const pageOrThrow = async () => {
     const page = await pagePromise
@@ -453,52 +516,91 @@ export async function getGitHubRelease(identity: GitHubReleaseIdentity): Promise
       pageTagPromise,
     ])
     if (latestTag) {
-      const assetsPromise = fetchAssets(owner, repo, latestTag)
+      const latestAssetsPromise = assetsForTag(latestTag)
       const entries = await atomPromise
       const entry = findAtomEntry(entries, latestTag)
       if (entry) {
         pageController.abort()
-        const assets = await waitForAssets(assetsPromise)
-        return releaseFromAtom(identity, entry, assets, true, assetsPromise)
+        if (contentMode) emitPreview(releaseFromAtom(identity, entry, [], true), latestTag)
+        return await finishResult(
+          (assets) => releaseFromAtom(identity, entry, assets, true, latestAssetsPromise),
+          latestAssetsPromise,
+        )
       }
-      const [page, latestAssets] = await Promise.all([pageOrThrow(), waitForAssets(assetsPromise)])
+      const page = await pageOrThrow()
       const pageTag = page.tag || latestTag
-      let pageAssets = latestAssets
-      let pageAssetsPromise = assetsPromise
-      if (pageTag !== latestTag) {
-        pageAssetsPromise = fetchAssets(owner, repo, pageTag)
-        pageAssets = await waitForAssets(pageAssetsPromise)
-      }
-      return releaseFromPage(identity, page, pageTag, pageAssets, pageAssetsPromise)
+      const pageAssetsPromise = pageTag === latestTag ? latestAssetsPromise : assetsForTag(pageTag)
+      if (contentMode) emitPreview(releaseFromPage(identity, page, pageTag, []), pageTag)
+      return await finishResult(
+        (assets) => releaseFromPage(identity, page, pageTag, assets, pageAssetsPromise),
+        pageAssetsPromise,
+      )
     }
     // API unavailable (rate limit/offline): the page redirect is authoritative.
     const page = await pageOrThrow()
     const tag = page.tag || ""
-    const assetsPromise = tag
-      ? fetchAssets(owner, repo, tag)
-      : Promise.resolve([] as GitHubReleaseAsset[])
-    const assets = await waitForAssets(assetsPromise)
-    return releaseFromPage(identity, page, tag, assets, assetsPromise)
+    const pageAssetsPromise = tag ? assetsForTag(tag) : Promise.resolve([] as GitHubReleaseAsset[])
+    if (contentMode) emitPreview(releaseFromPage(identity, page, tag, []), tag)
+    return await finishResult(
+      (assets) => releaseFromPage(identity, page, tag, assets, pageAssetsPromise),
+      pageAssetsPromise,
+    )
   }
 
   if (identity.mode === "tag") {
+    const identityTag = identity.tag || ""
+    // Atom 先手窗口：仅当调用方传了 onContent（希望正文先行）时启用；
+    // 900ms 内 Atom 未返回且并行页面已就绪，则先用页面正文 emit。
+    if (contentMode) {
+      const settledAtom = await Promise.race([
+        atomPromise.then(() => true),
+        new Promise<boolean>((resolve) => { safeTimeout(() => resolve(false), TAG_ATOM_GRACE_MS) }),
+      ])
+      if (!settledAtom) {
+        const earlyPage = await Promise.race([
+          pagePromise,
+          new Promise<null>((resolve) => { safeTimeout(() => resolve(null), 200) }),
+        ])
+        if (earlyPage) {
+          const tag = identityTag || earlyPage.tag
+          const pageAssetsPromise = assetsForTag(tag)
+          emitPreview(releaseFromPage(identity, earlyPage, tag, []), tag)
+          // 短等一次迟到的 Atom：拿到也不重翻正文，保持已上屏页面与缓存键稳定；
+          // 若 Atom 最终拿到条目则把后台页面请求取消掉。
+          const lateEntries = await Promise.race([
+            atomPromise,
+            new Promise<AtomEntry[]>((resolve) => { safeTimeout(() => resolve([]), ATOM_LATE_WAIT_MS) }),
+          ])
+          if (findAtomEntry(lateEntries, identityTag)) pageController.abort()
+          return await finishResult(
+            (assets) => releaseFromPage(identity, earlyPage, tag, assets, pageAssetsPromise),
+            pageAssetsPromise,
+          )
+        }
+      }
+    }
+
     const entries = await atomPromise
-    const entry = findAtomEntry(entries, identity.tag)
+    const entry = findAtomEntry(entries, identityTag)
     if (entry) {
       pageController.abort()
-      const assets = await waitForAssets(tagAssetPromise)
-      return releaseFromAtom(
-        identity,
-        entry,
-        assets,
-        !!entries[0] && entries[0].tag === entry.tag,
-        tagAssetPromise,
+      const isLatest = !!entries[0] && entries[0].tag === entry.tag
+      const entryAssetsPromise = assetsForTag(identityTag)
+      if (contentMode) emitPreview(releaseFromAtom(identity, entry, [], isLatest), identityTag)
+      return await finishResult(
+        (assets) => releaseFromAtom(identity, entry, assets, isLatest, entryAssetsPromise),
+        entryAssetsPromise,
       )
     }
     // Atom only keeps the latest 10 releases; older tags use the page fallback.
     const page = await pageOrThrow()
-    const assets = await waitForAssets(tagAssetPromise)
-    return releaseFromPage(identity, page, identity.tag || page.tag, assets, tagAssetPromise)
+    const resolvedTag = identityTag || page.tag
+    const pageAssetsPromise = resolvedTag ? assetsForTag(resolvedTag) : Promise.resolve([] as GitHubReleaseAsset[])
+    if (contentMode) emitPreview(releaseFromPage(identity, page, resolvedTag, []), resolvedTag)
+    return await finishResult(
+      (assets) => releaseFromPage(identity, page, resolvedTag, assets, pageAssetsPromise),
+      pageAssetsPromise,
+    )
   }
 
   // `/releases` and any other list-style entry: newest Atom entry, page fallback.
@@ -506,17 +608,21 @@ export async function getGitHubRelease(identity: GitHubReleaseIdentity): Promise
   const entry = findAtomEntry(entries, identity.tag)
   if (entry) {
     pageController.abort()
-    const assetsPromise = fetchAssets(owner, repo, entry.tag)
-    const assets = await waitForAssets(assetsPromise)
-    return releaseFromAtom(identity, entry, assets, true, assetsPromise)
+    const entryAssetsPromise = assetsForTag(entry.tag)
+    if (contentMode) emitPreview(releaseFromAtom(identity, entry, [], true), entry.tag)
+    return await finishResult(
+      (assets) => releaseFromAtom(identity, entry, assets, true, entryAssetsPromise),
+      entryAssetsPromise,
+    )
   }
   const page = await pageOrThrow()
   const tag = page.tag || ""
-  const assetsPromise = tag
-    ? fetchAssets(owner, repo, tag)
-    : Promise.resolve([] as GitHubReleaseAsset[])
-  const assets = await waitForAssets(assetsPromise)
-  return releaseFromPage(identity, page, tag, assets, assetsPromise)
+  const pageAssetsPromise = tag ? assetsForTag(tag) : Promise.resolve([] as GitHubReleaseAsset[])
+  if (contentMode) emitPreview(releaseFromPage(identity, page, tag, []), tag)
+  return await finishResult(
+    (assets) => releaseFromPage(identity, page, tag, assets, pageAssetsPromise),
+    pageAssetsPromise,
+  )
 }
 
 /** 页面标题里的日期（GitHub 风格）。 */

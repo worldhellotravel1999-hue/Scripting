@@ -377,6 +377,9 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
   const [pageReady, setPageReady] = useState(false)
   const [pageContentReady, setPageContentReady] = useState(false)
   const [pageError, setPageError] = useState("")
+  /** 最后一次成功注入到当前文档的全量译文快照；null 表示新文档或尚未成功注入。 */
+  const injectedSnapshotRef = useRef<Record<string, string> | null>(null)
+  const injectedModeRef = useRef<ViewMode>("translated")
 
   const [preferences] = useState(() => loadPreferences())
   const targetLanguages = preferences.defaultTargetLanguageCodes.length
@@ -429,13 +432,22 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
       setLoadError("Provide a GitHub repository, README, or Release URL.")
       return () => { active = false }
     }
-    getGitHubRelease(identity)
+    // 正文先到先上屏（onContent）；之后 release 引用保持不变，避免重建页面和重翻正文。
+    // 资产晚到由下方 assetsPromise effect 通过 window.__lingoAssets 补齐。
+    let contentShown = false
+    getGitHubRelease(identity, (content) => {
+      if (!active || contentShown) return
+      contentShown = true
+      setRelease(content)
+    })
       .then((info) => {
-        if (!active) return
+        if (!active || contentShown) return
+        contentShown = true
         setRelease(info)
       })
       .catch((reason) => {
-        if (!active) return
+        if (!active || contentShown) return
+        // 正文已显示后任何迟到失败都不再切到整页 ErrorView。
         setLoadState("error")
         setLoadError(reason instanceof Error ? reason.message : String(reason))
       })
@@ -479,6 +491,8 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
     setPageReady(false)
     setPageContentReady(false)
     setPageError("")
+    // 新文档加载前清空已注入快照：旧文档的 key 不能作为新 WebView 的增量基准。
+    injectedSnapshotRef.current = null
     // 在同一个 effect 中写入并加载，不能把尚未提交的 pagePath 当写入失败。
     const pagePath = githubPageFile(prepared.html, prepared.sourceHash)
     if (!pagePath) {
@@ -564,55 +578,112 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
 
   // 资产区可能比正文晚到：页面已经显示后，把慢请求的结果补进占位区，
   // 不让下载列表把正文/翻译的首帧拖到超时。
+  // assetsPromise 只订阅一次；重试只重试 evaluateJavaScript 注入本身。
   useEffect(() => {
     const assetsPromise = release?.assetsPromise
     if (!assetsPromise || !pageReady) return
     let active = true
+    let subscribed = false
+    let assetsHtml = ""
     let attempts = 0
-    const apply = () => {
-      if (!active) return
+    let injecting = false
+    let injected = false
+
+    const inject = async () => {
+      if (!active || injected || injecting || !assetsHtml) return
       if (!controller.isAttached) {
         if (attempts < 12) {
           attempts += 1
-          safeTimeout(apply, 150)
+          safeTimeout(() => { void inject() }, 150)
         }
         return
       }
+      injecting = true
+      try {
+        const script = `if (typeof window.__lingoAssets !== "function") return false; window.__lingoAssets(${JSON.stringify(assetsHtml)}); return true`
+        const applied = await controller.evaluateJavaScript(script)
+        if (!active) return
+        if (applied !== false) {
+          injected = true
+          return
+        }
+      } catch {}
+      injecting = false
+      if (!active) return
+      if (attempts < 16) {
+        attempts += 1
+        safeTimeout(() => { void inject() }, 150)
+      }
+    }
+
+    if (!subscribed) {
+      subscribed = true
       assetsPromise.then((assets) => {
         if (!active || !assets.length) return
         const html = githubAssetsHTML(assets)
-        if (!html) return
-        const script = `if (typeof window.__lingoAssets !== "function") return false; window.__lingoAssets(${JSON.stringify(html)}); return true`
-        controller.evaluateJavaScript(script).then((applied) => {
-          if (!active || applied !== false) return
-          if (attempts < 16) {
-            attempts += 1
-            safeTimeout(apply, 150)
-          }
-        }, () => {})
+        if (!html || injected) return
+        assetsHtml = html
+        void inject()
       }, () => {})
     }
-    apply()
     return () => { active = false }
-  }, [release, pageReady, controller])
+  }, [release?.assetsPromise, pageReady, controller])
 
   useEffect(() => {
-    if (!pageReady || !prepared) return
-    const map: Record<string, string> = {}
+    if (!pageReady || !prepared) {
+      injectedSnapshotRef.current = null
+      return
+    }
+    const fullMap: Record<string, string> = {}
     if (translations) {
       for (const segment of prepared.segments) {
         const value = translations[segment.index]
         if (typeof value !== "string" || !value.trim()) continue
-        map[segment.index] = `${segment.leading}${value}${segment.trailing}`
+        fullMap[segment.index] = `${segment.leading}${value}${segment.trailing}`
       }
     }
     // 页面脚本在 </body> 前才定义 __lingoSet。loadFile 返回与脚本执行之间
     // 偶尔有极短的空窗；只注入一次会在空窗里抛异常，译文就再也进不去。
     // 未 attach / 未 ready 都做有限重试，成功后才把页面显示出来。
+    // 增量注入：只发送「相比最后一次成功注入」新增或变化的 key；
+    // 快照只在 evaluateJavaScript 成功后更新，失败重试仍基于上一份已确认快照计算。
     const reset = translationState === "loading" && translations === null && translationPass > 0
-    const script = `if (typeof window.__lingoSet !== "function") return false; return window.__lingoSet(${JSON.stringify(map)}, ${JSON.stringify(mode)}, ${reset})`
     let active = true
     let attempts = 0
+
+    const buildScript = (): string | null => {
+      const lastMap = injectedSnapshotRef.current
+      if (lastMap === null) {
+        const script = `if (typeof window.__lingoSet !== "function") return false; return window.__lingoSet(${JSON.stringify(fullMap)}, ${JSON.stringify(mode)}, ${reset})`
+        return script
+      }
+      let removed = false
+      for (const key in lastMap) {
+        if (Object.prototype.hasOwnProperty.call(lastMap, key) && !Object.prototype.hasOwnProperty.call(fullMap, key)) {
+          removed = true
+          break
+        }
+      }
+      if (removed) {
+        // 译文集合缩小（如手动重翻清空）：必须 replace=true 全量替换，避免残留旧 key。
+        const script = `if (typeof window.__lingoSet !== "function") return false; return window.__lingoSet(${JSON.stringify(fullMap)}, ${JSON.stringify(mode)}, true)`
+        return script
+      }
+      const delta: Record<string, string> = {}
+      let deltaCount = 0
+      for (const key in fullMap) {
+        if (!Object.prototype.hasOwnProperty.call(fullMap, key)) continue
+        if (lastMap[key] !== fullMap[key]) {
+          delta[key] = fullMap[key]
+          deltaCount += 1
+        }
+      }
+      if (deltaCount === 0 && mode === injectedModeRef.current) {
+        return null // 页面状态已与目标一致，无需过桥
+      }
+      return `if (typeof window.__lingoSet !== "function") return false; return window.__lingoSet(${JSON.stringify(delta)}, ${JSON.stringify(mode)}, false)`
+    }
+
     const apply = async () => {
       if (!active) return
       if (!controller.isAttached && attempts < 12) {
@@ -621,9 +692,17 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
         return
       }
       try {
+        const script = buildScript()
+        if (script === null) {
+          if (injectedSnapshotRef.current !== null) setPageContentReady(true)
+          return
+        }
         const applied = await controller.evaluateJavaScript(script)
         if (!active) return
         if (applied !== false) {
+          // 只有确认页面已执行成功，才把这批 fullMap 记为已注入基准。
+          injectedSnapshotRef.current = { ...fullMap }
+          injectedModeRef.current = mode
           setPageContentReady(true)
           return
         }
@@ -650,6 +729,7 @@ export function GitHubReleaseContent(props: { url: string; onClose: () => void }
     setTranslationError("")
     setTranslationProgress("")
     setPageContentReady(false)
+    injectedSnapshotRef.current = null
     manualRunRef.current = false
     setReloadToken((value) => value + 1)
   }
