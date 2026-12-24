@@ -6,7 +6,7 @@ import {
 import type { CanvasRenderingContext, Color } from "scripting"
 import { ACCENT, BAND_BG, CODE, LINE, Note, SURFACE, tinted } from "./theme"
 import {
-  EMPTY_SPEED, SPEED_BUDGET, SPEED_NODE, advanceTimeline, approach, formatMbps, formatTraffic,
+  EMPTY_SPEED, SPEED_BUDGET, SPEED_NODE, advanceTimeline, approach, chartWindowStart, formatMbps, formatTraffic,
   linkKind, loadSpeedRecord, niceMax, peakSpeed, phaseLabel, recordFromState, runSpeedTest,
   samplesOf, saveSpeedRecord, speedGrade, steadySpeed,
 } from "./utils/speedtest"
@@ -228,8 +228,8 @@ function drawChart(ctx: CanvasRenderingContext, size: { width: number; height: n
   const span = Math.max(6, Math.min(14, last))
   const from = Math.max(0, last - span)
   const peak = Math.max(1, smoother.peak)
-  // 尚未滑入的新点夹在右边缘，避免离屏绘制；左端超出窗口的部分交给画布裁切。
-  const xOf = (t: number) => Math.min(width - 2, width - 2 - ((last - t) / span) * (width - 4))
+  // 尚未滑入的新点夹在右边缘，避免离屏绘制；左端窗口起点映射到 x=0，更左的历史点交给画布裁切。
+  const xOf = (t: number) => Math.min(width - 2, width - 2 - ((last - t) / span) * (width - 2))
   const yOf = (value: number) => height - 3 - Math.max(0, value) / peak * (height - 11)
 
   // 低通与方向筛选不依赖窗口位置，按“采样序列版本”缓存，避免每帧重建数组。
@@ -253,9 +253,8 @@ function drawChart(ctx: CanvasRenderingContext, size: { width: number; height: n
   const series = CHART_SERIES
   for (const row of series) {
     const all = smoother.filtered[row.phase]
-    // 窗口左边界之外的点不参与绘制；直接跳过而非再过滤出一份数组。
-    let start = 0
-    while (start < all.length && all[start].t < from) start++
+    // 回退一个窗口外的点作为起笔，让曲线延伸到左边缘外被裁切；直接跳过而非过滤出新数组。
+    const start = chartWindowStart(all, from)
     if (start >= all.length) continue
     const coords: { x: number; y: number }[] = []
     for (let index = start; index < all.length; index++) {

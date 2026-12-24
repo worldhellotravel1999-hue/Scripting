@@ -22,13 +22,18 @@ function StateChip({ label, color }: { label: string; color: Color }) {
     {label}
   </Text>
 }
+export function serviceRegionLabel(service: Pick<ServiceResult, "state" | "regionCode" | "detail">, loading: boolean): string {
+  const state = serviceStateParts(service.state, service.regionCode)
+  const pending = loading && service.detail === "未检测"
+  return state.code || (pending ? "检测中…" : "未取得")
+}
 function ServiceCell({ service, loading, index = 0 }: {
   service: ServiceResult; loading: boolean; index?: number
 }) {
   const shown = useEntrance(index * 26)
   const pending = loading && service.detail === "未检测"
   const state = serviceStateParts(service.state, service.regionCode)
-  const regionText = state.code || (loading ? "检测中…" : "未取得")
+  const regionText = serviceRegionLabel(service, loading)
   const regionSource = state.code ? serviceRegionSourceLabel(service.regionSource) : ""
   const tint = tone(service.state)
   return <VStack alignment="leading" spacing={5} padding={{ vertical: 9 }}

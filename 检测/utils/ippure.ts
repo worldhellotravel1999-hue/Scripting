@@ -31,16 +31,82 @@ const asn = (value: unknown): string | null => typeof value === "number" && Numb
 /** 页面只提供安全客户端与资源；具体地址由脚本入参 target 决定，不依赖 URL 参数。 */
 const PAGE_URL = "https://ippure.com/"
 
+export interface IPPurePageRaw {
+  basic?: unknown
+  /** 安全客户端 /api/info/ip-risk/:ip 的响应信封：{ ok, my_ip, data: { risk_score, ip? } } */
+  riskEnvelope?: unknown
+  /** 本次实际发起风险请求的目标地址（IPv6 不发请求时为 null）。 */
+  riskTarget?: string | null
+  /** Pinia 兜底里紧随 getIpQuality(target) 解析后抓取的 store.ipQuality 快照。 */
+  riskStore?: unknown
+  traffic?: unknown
+  bilibili?: unknown
+  cf?: unknown
+}
+
+/**
+ * 把网页接口信封 / Pinia 快照归一成 parseIPPure 认识的结构。
+ * 关键事实（已线上实测）：
+ * 1. 风险接口 data 里只有 risk_score，顶层 my_ip 是“请求方出口 IP”而不是被查询 IP，不能当 riskIP。
+ * 2. 风险分的归属证据来自“本次请求 URL 的目标地址”；若响应体显式带了冲突的 ip/query 字段，则原样传出交由同址校验拒绝。
+ * 3. 函数内部不引用模块级变量，方便 .toString() 内联进 WebView 注入脚本。
+ */
+export function extractIPPurePagePayload(input: IPPurePageRaw, target: string): Record<string, any> {
+  const textOf = (value: unknown): string | null =>
+    typeof value === "string" && value.trim() ? value.trim() : null
+  const obj = (value: unknown): Record<string, any> | null =>
+    value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : null
+  const scoreOf = (value: unknown): number | null =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
+
+  const resolveRisk = (rawScore: unknown, explicitIP: unknown, requestedIP: string | null) => {
+    const score = scoreOf(rawScore)
+    if (score === null || !requestedIP) return { risk: null, riskIP: null }
+    return { risk: score, riskIP: textOf(explicitIP) || requestedIP }
+  }
+
+  const envelope = obj(input.riskEnvelope)
+  const envelopeBody = envelope && envelope.ok !== false ? envelope : null
+  const envelopeData = obj(envelopeBody?.data)
+  const fromEnvelope = resolveRisk(
+    envelopeData ? envelopeData.risk_score : envelopeBody?.risk_score,
+    envelopeData?.ip ?? envelopeBody?.ip ?? envelopeData?.query,
+    input.riskTarget || null,
+  )
+
+  const storeBox = obj(input.riskStore)
+  const storeData = obj(storeBox?.data) || storeBox
+  const fromStore = resolveRisk(
+    storeData?.risk_score,
+    storeData?.ip ?? storeData?.query,
+    storeData ? target : null,
+  )
+  const chosen = fromEnvelope.risk !== null ? fromEnvelope : fromStore
+
+  return {
+    queriedIP: target,
+    basic: obj(input.basic),
+    risk: chosen.risk,
+    riskIP: chosen.riskIP,
+    traffic: input.traffic ?? null,
+    bilibili: obj(input.bilibili),
+    cf: obj(input.cf),
+  }
+}
+
 // 使用网站自己的安全客户端；资源名从当前页面发现，不固定带 hash 的脚本文件名。
 // 直接从脚本 fetch 会得到 {ok:false}，因为安全客户端负责 x-k/x-t 签名和失败重试。
 // 仅返回查询数据，不读取浏览器指纹、Cookie 或身份信息。
 const PAGE_QUERY = `
+  const extractPayload = ${extractIPPurePagePayload.toString()};
   const started = Date.now();
+  const deadline = started + 6300;
   const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
   const assets = [...document.querySelectorAll('link[href]')].map(e => e.href);
-  const securityURL = assets.find(url => /security\\.[^/]+\\.js/.test(url));
-  const summaryURL = assets.find(url => /getCfEntSummary\\.[^/]+\\.js/.test(url));
-  const result = { queriedIP: target, basic: null, risk: null, riskIP: null, traffic: null, bilibili: null, cf: null };
+  const allScripts = [...new Set([...assets, ...[...document.querySelectorAll('script[src]')].map(e => e.src)])];
+  const securityURL = allScripts.find(url => /security\\.[^/]+\\.js/.test(url));
+  const summaryURL = allScripts.find(url => /getCfEntSummary\\.[^/]+\\.js/.test(url));
+  let result = { queriedIP: target, basic: null, risk: null, riskIP: null, traffic: null, bilibili: null, cf: null };
 
   let client = null;
   try { client = securityURL ? (await import(securityURL)).s : null; } catch { /* 页面资源变更时走 Pinia 兜底 */ }
@@ -62,15 +128,19 @@ const PAGE_QUERY = `
         if (value) result.cf = { ip: value.ip, risk_score: value.risk_score, geo: value.geo };
       } catch { /* Cloudflare 风险是可选项 */ }
     })() : Promise.resolve();
-    const [basic, risk, bilibili] = await Promise.all([
+    const [basicEnvelope, riskEnvelope, biliEnvelope] = await Promise.all([
       readJSON(client.get(basicURL)),
       riskURL ? readJSON(client.get(riskURL)) : Promise.resolve(null),
       readJSON(client.get(bilibiliURL)),
     ]);
-    result.basic = basic?.data ?? null;
-    result.risk = risk?.data?.risk_score ?? null;
-    result.riskIP = risk?.my_ip ?? null;
-    result.bilibili = bilibili?.data ?? null;
+    const basic = basicEnvelope?.data ?? null;
+    result = extractPayload({
+      basic,
+      riskEnvelope,
+      riskTarget: riskURL ? target : null,
+      bilibili: biliEnvelope?.data ?? null,
+      cf: result.cf,
+    }, target);
     const asn = result.basic?.asn?.number;
     if (asn) {
       // ASN 级流量统计是第二跳，个别 ASN 会慢到 3s；给个上限，超时就算本次未取得。
@@ -84,37 +154,62 @@ const PAGE_QUERY = `
     if (result.basic || result.risk !== null || result.traffic || result.bilibili) return JSON.stringify(result);
   }
 
-  // 安全客户端暂不可用时保留原有 Pinia 路径，避免站点升级导致整项失灵。
+  // 安全客户端暂不可用时保留 Pinia 兜底。
+  // 注意：站点 action 首次触发时会顺带拉取本机出口数据并覆盖共享 store，
+  // 并发调用会互相串分。因此这里必须串行执行，且在每次 await 返回的同一拍立刻拷贝快照。
   let store = null;
-  while (!store && Date.now() - started < 2500) {
+  while (!store && Date.now() < deadline - 3000) {
     store = document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia?._s?.get('ipinfo');
     if (!store) await wait(100);
   }
   if (!store || typeof store.getBasicIpInfo !== 'function') return null;
-  let cf = result.cf, finished = false;
-  const tasks = [
-    Promise.resolve().then(() => store.getBasicIpInfo(target, false)).then(() => {
-      const asn = store.basicInfo?.data?.asn?.number;
-      if (asn && typeof store.getAsnBotClass === 'function') return store.getAsnBotClass(asn);
-    }),
-    Promise.resolve().then(() => target.includes(':') || typeof store.getIpQuality !== 'function'
-      ? null : store.getIpQuality(target, false)),
-    Promise.resolve().then(() => store.getBilibili(target)),
-  ];
-  if (summaryURL) tasks.push(import(summaryURL).then(module => module.g(target, true)).then(value => {
-    if (value) cf = {ip:value.ip, risk_score:value.risk_score, geo:value.geo};
-  }));
-  Promise.allSettled(tasks).then(() => { finished = true; });
-  while (!finished && Date.now() - started < 10000) await wait(100);
-  return JSON.stringify({
-    queriedIP: target,
-    basic: store.basicInfo?.data,
-    risk: store.ipQuality?.data?.risk_score,
-    riskIP: store.ipQuality?.data?.ip,
-    traffic: store.asnFigure?.botClass,
-    bilibili: store.bilibili?.rawData,
-    cf,
-  });
+  const snapshot = (value) => value == null ? null : JSON.parse(JSON.stringify(value));
+  const step = async (run, cap) => {
+    const budget = Math.min(cap, deadline - Date.now());
+    if (budget <= 0) return false;
+    return Promise.race([Promise.resolve().then(run).then(() => true, () => false), wait(budget).then(() => false)]);
+  };
+  let basicData = null, qualityData = null, biliData = null, botData = null;
+  if (await step(() => store.getBasicIpInfo(target, false), 3200)) {
+    basicData = snapshot(store.basicInfo?.data);
+    botData = snapshot(store.asnFigure?.botClass);
+  }
+  const asnNumber = basicData?.asn?.number;
+  if (asnNumber && typeof store.getAsnBotClass === 'function' && botData == null) {
+    if (await step(() => store.getAsnBotClass(asnNumber), 1500)) botData = snapshot(store.asnFigure?.botClass);
+  }
+  if (!target.includes(':') && typeof store.getIpQuality === 'function') {
+    // 若上一次超时留下的请求仍在飞，等它落定后再发本次请求，避免迟到响应覆盖 store.ipQuality。
+    while (store.ipQuality?.loading && Date.now() < deadline - 1200) await wait(60);
+    if (await step(() => store.getIpQuality(target, false), 2600)) {
+      qualityData = snapshot(store.ipQuality?.data);
+      // 短暂核对：若紧跟着的残留请求把结果改成了别的值且风险分不同，放弃这份不确定快照。
+      const capturedRisk = qualityData?.risk_score;
+      await wait(180);
+      if (store.ipQuality?.loading || store.ipQuality?.data?.risk_score !== capturedRisk) qualityData = null;
+    }
+  }
+  if (typeof store.getBilibili === 'function' && Date.now() < deadline - 300) {
+    if (await step(() => store.getBilibili(target), 2200)) biliData = snapshot(store.bilibili?.rawData);
+  }
+  if (summaryURL && Date.now() < deadline - 300) {
+    await Promise.race([
+      import(summaryURL).then(module => module.g(target, true)).then(value => {
+        if (value) result.cf = {ip:value.ip, risk_score:value.risk_score, geo:value.geo};
+      }).catch(() => {}),
+      wait(Math.min(1200, deadline - Date.now())),
+    ]);
+  }
+  if (!basicData && !qualityData && !biliData && !result.cf) return null;
+  result = extractPayload({
+    basic: basicData,
+    riskEnvelope: null,
+    riskStore: qualityData,
+    traffic: botData,
+    bilibili: biliData,
+    cf: result.cf,
+  }, target);
+  return JSON.stringify(result);
 `
 
 type PageLease = { web: WebViewController; ready: Promise<boolean> }

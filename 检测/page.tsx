@@ -1,14 +1,14 @@
 import {
-  AbortController, Button, Circle, GeometryReader, HStack, Image, Map, MapCircle, MapCompass, MapScaleView,
+  AbortController, Button, Canvas, Circle, GeometryReader, HStack, Image, Map, MapCircle, MapCompass, MapScaleView,
   Marker, Navigation, NavigationStack, ProgressView, Rectangle, ScrollView, Spacer, Text, TextField,
-  VStack, ZStack, modifiers, useEffect, useMemo, useObservable, useRef, useState,
+  VStack, ZStack, modifiers, useColorScheme, useEffect, useMemo, useObservable, useRef, useState,
 } from "scripting"
-import type { Color } from "scripting"
+import type { CanvasRenderingContext, Color } from "scripting"
 import { fetchExitProbe, formatIPAddress, formatIPLocation, getPrivacyMode, setPrivacyMode } from "./utils/ip"
 import { approximateRadiusMeters, hasCoordinates } from "./utils/map"
 import { lookupAddress, validIPAddress } from "./utils/lookup"
 import type { LookupResult } from "./utils/lookup"
-import { accessTypeLabel, detectionTime, locationDetails, networkDetails, networkIdentity } from "./utils/details"
+import { accessTypeLabel, detectionTime, locationDetails, networkDetails, networkIdentity, overviewStatusLine } from "./utils/details"
 import { activeRiskFlags, shouldShowRiskScale } from "./utils/flags"
 import { buildWidgetSnapshot, saveWidgetSnapshot } from "./utils/widget_sync"
 import { scheduleWidgetReload } from "./utils/widget_reload"
@@ -26,8 +26,12 @@ import { assessWebRTC, fetchWebRTC, normalizeRTCAddress } from "./utils/webrtc"
 import type { WebRTCReport } from "./utils/webrtc"
 import {
   ACCENT, Band, CODE, FlagRow, GradientTitle, IconButton, LABEL_WIDTH, LINE, Note, PAGE_BG,
-  Reveal, RiskScale, Row, SURFACE, ScanLine, StatusDot, Tag, animate, animateIfCurrent, useEntrance,
+  Reveal, RiskScale, Row, SURFACE, ScanLine, StatusDot, Tag, animate, animateIfCurrent, tinted, useEntrance,
 } from "./theme"
+import {
+  PROBE_SKELETON, SEG_A, SEG_B, SEG_BACKSLASH, SEG_C, SEG_D, SEG_E, SEG_F, SEG_G, SEG_SLASH,
+  clockLockFrame, clockProbeFrame, sevenSegmentKind, sevenSegmentMask, sevenSegmentWeight, wrapClockLines,
+} from "./utils/seven_segment"
 
 type PageState = {
   loading: boolean
@@ -45,11 +49,15 @@ type PageState = {
   network: NetworkReport | null
   networkLoading: boolean
   updatedAt: string
+  /** 本轮核心归属是否已完成；失败时为 false，顶部状态行不冒充完成时间。 */
+  coreComplete: boolean
+  /** 检测轮次号：每次发起查询（含相同 IP 的手动重查）递增，驱动电子钟重新跳字→锁定。 */
+  round: number
 }
 const EMPTY: PageState = {
   loading: true, error: null, ip: "", source: "", manual: false,
   result: null, lookupLoading: true, geo: null, pure: null, pureLoading: true, rtc: null, rtcLoading: true,
-  network: null, networkLoading: true, updatedAt: "",
+  network: null, networkLoading: true, updatedAt: "", coreComplete: false, round: 0,
 }
 const GEO_SOURCES = ["Cloudflare", "IP2Location", "DB-IP", "MaxMind", "IPInfo.io", "Bilibili"]
 const TITLE_COLORS: Color[] = [
@@ -69,10 +77,14 @@ const MAP_STYLE = { style: "standard", elevation: "realistic", showsTraffic: fal
 
 /** 顶部状态文案；把它抽成字符串，动画才能按文案变化触发而不是每次渲染都触发。 */
 function statusLine(state: PageState): string {
-  if (state.loading) return "正在检测…"
-  if (state.pureLoading) return "补充 IPPure…"
-  if (state.networkLoading || state.rtcLoading) return "补充网络诊断…"
-  return state.updatedAt || "等待重试"
+  return overviewStatusLine({
+    loading: state.loading,
+    pureLoading: state.pureLoading,
+    networkLoading: state.networkLoading,
+    rtcLoading: state.rtcLoading,
+    updatedAt: state.updatedAt,
+    coreComplete: state.coreComplete,
+  })
 }
 
 function CloseGlyph() {
@@ -385,42 +397,223 @@ function SearchField({ onCommit, onDirty }: {
     transition={Transition.opacity().combined(Transition.offset({ x: 0, y: 7 }))} />
 }
 
-function IPScanValue({ ip, scanning, privacy }: { ip: string; scanning: boolean; privacy: boolean }) {
-  const [frame, setFrame] = useState(0)
-  const [drifting, setDrifting] = useState(false)
+// 电子钟点亮段沿用 CODE.input 的浅深双色（Canvas fillStyle 需要具体色值字符串）。
+const CLOCK_LIT = { light: "#1F6796", dark: "#8DD5FF" } as const
 
+/** 在 ctx 当前路径里追加一段两端斜切的六边形笔段（水平、垂直、斜向通用）。 */
+function appendSegmentPath(ctx: CanvasRenderingContext, x0: number, y0: number, x1: number, y1: number, r: number) {
+  const dx = x1 - x0, dy = y1 - y0
+  const len = Math.hypot(dx, dy) || 1
+  const ux = dx / len, uy = dy / len
+  const nx = -uy, ny = ux
+  const c = Math.min(len * 0.4, r * 0.85)
+  ctx.moveTo(x0, y0)
+  ctx.lineTo(x0 + ux * c + nx * r, y0 + uy * c + ny * r)
+  ctx.lineTo(x1 - ux * c + nx * r, y1 - uy * c + ny * r)
+  ctx.lineTo(x1, y1)
+  ctx.lineTo(x1 - ux * c - nx * r, y1 - uy * c - ny * r)
+  ctx.lineTo(x0 + ux * c - nx * r, y0 + uy * c - ny * r)
+  ctx.closePath()
+}
+
+function appendDotPath(ctx: CanvasRenderingContext, x: number, y: number, radius: number) {
+  ctx.moveTo(x + radius, y)
+  ctx.arc(x, y, radius, 0, Math.PI * 2)
+}
+
+/** 单个数码管槽位的笔段 / 分隔点画进 ctx；lit 为 true 画亮段，false 画“8”底影。 */
+function drawSegmentSlot(ctx: CanvasRenderingContext, ch: string, ox: number, oy: number,
+  u: number, h: number, r: number, lit: boolean, separatorLit: boolean) {
+  const kind = sevenSegmentKind(ch)
+  if (kind === "dot" || kind === "colon") {
+    // 分隔点没有底影；亮暗完全由 separatorLit 决定（跳字期闪烁，锁定后常亮）。
+    if (!separatorLit) return
+    const cx = ox + u * 0.5
+    const dotR = Math.max(1.15, r * 1.08)
+    if (kind === "dot") appendDotPath(ctx, cx, oy + h - r * 1.1, dotR)
+    else {
+      appendDotPath(ctx, cx, oy + h * 0.32, dotR)
+      appendDotPath(ctx, cx, oy + h * 0.70, dotR)
+    }
+    return
+  }
+  if (kind === "space") return
+
+  // 轻微斜体倾角（上端略向右），还原电子钟数码管的经典字形。
+  const lean = u * 0.045
+  const slant = (x: number, y: number): [number, number] => [ox + x + lean * (1 - y / h), oy + y]
+
+  const bar = (x0: number, y0: number, x1: number, y1: number) => {
+    const [ax, ay] = slant(x0, y0), [bx, by] = slant(x1, y1)
+    appendSegmentPath(ctx, ax, ay, bx, by, r)
+  }
+
+  if (kind === "dash") {
+    const mask = lit ? sevenSegmentMask(ch) : SEG_G
+    if (mask & SEG_G) bar(r + u * 0.04, h * 0.5, u - r - u * 0.04, h * 0.5)
+    return
+  }
+
+  // 数字位（含 x 与 /）底影统一画完整的“8”，点亮时画真实段形。
+  const mask = lit ? sevenSegmentMask(ch) : (SEG_A | SEG_B | SEG_C | SEG_D | SEG_E | SEG_F | SEG_G)
+  const xL = r + u * 0.06, xR = u - r - u * 0.06
+  const yT = r, yM = h * 0.5, yB = h - r
+  const gap = r * 1.5
+  if (mask & SEG_A) bar(xL + gap, yT, xR - gap, yT)
+  if (mask & SEG_G) bar(xL + gap * 0.85, yM, xR - gap * 0.85, yM)
+  if (mask & SEG_D) bar(xL + gap, yB, xR - gap, yB)
+  if (mask & SEG_F) bar(xL, yT + gap, xL, yM - gap)
+  if (mask & SEG_B) bar(xR, yT + gap, xR, yM - gap)
+  if (mask & SEG_E) bar(xL, yM + gap, xL, yB - gap)
+  if (mask & SEG_C) bar(xR, yM + gap, xR, yB - gap)
+  // 斜杠与隐私 x 的交叉斜段：x = 正斜 + 反斜两条对角笔段同时点亮。
+  if (mask & SEG_SLASH) bar(xL - r * 0.2, yB - r * 0.2, xR + r * 0.2, yT + r * 0.2)
+  if (mask & SEG_BACKSLASH) bar(xL - r * 0.2, yT + r * 0.2, xR + r * 0.2, yB - r * 0.2)
+}
+
+function lineWeight(text: string): number {
+  let total = 0
+  for (const ch of Array.from(text)) total += sevenSegmentWeight(ch)
+  return Math.max(1, total)
+}
+
+/** 整条 IP 电子钟一次画完：长 IPv6 自动折行且各行共用同一笔段字号；先画“8”底影再画亮段。 */
+function drawSevenSegmentClock(ctx: CanvasRenderingContext, size: { width: number; height: number },
+  text: string, separatorLit: boolean, dark: boolean) {
+  const width = Math.max(1, size.width), height = Math.max(1, size.height)
+  ctx.clearRect(0, 0, width, height)
+  if (!text) return
+  const MAX_UNIT = 14.2
+  const lines = wrapClockLines(text, 13.8)
+  const rowH = height / lines.length
+  let unit = MAX_UNIT
+  for (const line of lines) {
+    unit = Math.min(unit, (width - 1) / lineWeight(line), (rowH - 1.5) / 1.86)
+  }
+  unit = Math.max(2.2, unit)
+  const h = unit * 1.86
+  const r = Math.max(0.8, unit * 0.082)
+  const litColor = dark ? CLOCK_LIT.dark : CLOCK_LIT.light
+
+  // 1) 未点亮“8”字底影：整行所有“8”合并成一条 path 一次 fill。
+  ctx.fillStyle = tinted(litColor, dark ? 0.095 : 0.08)
+  ctx.beginPath()
+  for (let row = 0; row < lines.length; row++) {
+    const chars = Array.from(lines[row])
+    const originY = rowH * row + (rowH - h) * 0.5
+    let x = 0.5
+    for (let i = 0; i < chars.length; i++) {
+      const advance = unit * sevenSegmentWeight(chars[i])
+      if (sevenSegmentKind(chars[i]) !== "dot" && sevenSegmentKind(chars[i]) !== "colon") {
+        drawSegmentSlot(ctx, chars[i], x, originY, unit, h, r, false, false)
+      }
+      x += advance
+    }
+  }
+  ctx.fill()
+
+  // 2) 点亮段 + 分隔点（separatorLit=false 时分隔点不画，形成闪烁）：同样合并成一条 path。
+  //    段形直接瞬时切换，不做透明度/位置过渡。
+  ctx.fillStyle = litColor
+  ctx.beginPath()
+  for (let row = 0; row < lines.length; row++) {
+    const chars = Array.from(lines[row])
+    const originY = rowH * row + (rowH - h) * 0.5
+    let x = 0.5
+    for (let i = 0; i < chars.length; i++) {
+      drawSegmentSlot(ctx, chars[i], x, originY, unit, h, r, true, separatorLit)
+      x += unit * sevenSegmentWeight(chars[i])
+    }
+  }
+  ctx.fill()
+}
+
+const CLOCK_TICK_MS = 40
+
+/**
+ * 电子闹钟式 IP 显示：七段数码管 + 浅淡“8”字底影，只用段形瞬时跳变。
+ * - 出口探测中：骨架各位独立跳字、分隔点闪烁（直到拿到出口 IP 才转锁定）；
+ * - IP 到达 / 手动查询（含重复查同一 IP）：跳字后从左到右依次锁定常亮，完成后彻底停止定时器；
+ * - 隐私开关切换：直接按当前 step 用新 target 重算，锁定位段形立即换、不重播动画；
+ * - 全程无 numericText 滚轮、无位置漂移、无模糊。
+ */
+function IPScanValue({ ip, scanning, privacy, manual, round }: {
+  ip: string; scanning: boolean; privacy: boolean; manual: boolean; round: number
+}) {
+  const dark = useColorScheme() === "dark"
+  const target = ip ? formatIPAddress(ip, privacy) : ""
+  const probing = !ip && scanning
+
+  const [probeTick, setProbeTick] = useState(0)
+  const [lockStep, setLockStep] = useState(0)
+  const [lockSpec, setLockSpec] = useState({ leadSteps: 3, lockSteps: 11 })
+  // 记录上一轮是否处于探测态，用来区分“探测后首次拿到 IP”与“手动查询直接给目标”。
+  const wasProbingRef = useRef(!ip && scanning)
+
+  // 探测阶段跳字定时器：仅在 !ip && scanning 时运行。
   useEffect(() => {
-    if (!scanning || ip) return
+    if (!probing) return
+    let tick = 0
+    setProbeTick(0)
     const timer = setInterval(() => {
-      try { setFrame(value => value + 1) }
-      catch (error) { console.log("[IP检测] IP 滚动动画", String(error)) }
-    }, 105)
+      try {
+        tick += 1
+        setProbeTick(tick)
+      } catch (error) {
+        console.log("[IP检测] 电子钟探测跳字", String(error))
+        clearInterval(timer)
+      }
+    }, CLOCK_TICK_MS + 12)
     return () => clearInterval(timer)
-  }, [scanning, ip])
+  }, [probing, round])
 
+  // 目标锁定定时器：依赖不含 scanning 原值，所以出口先到、归属收尾把 scanning 变 false 时不会重播。
+  // privacy 也故意不进依赖：隐私开关只改变传给 clockLockFrame 的 target，锁定位直接换段形。
   useEffect(() => {
-    if (!scanning || ip) {
-      setDrifting(false)
+    if (!ip) {
+      wasProbingRef.current = probing
       return
     }
+    const cameFromProbe = wasProbingRef.current
+    wasProbingRef.current = false
+    // 步长 40ms：探测后 1 步前奏 + 10 步扫锁（0.44s）；手动查询 4 步全位跳字 + 13 步扫锁（0.68s）。
+    const spec = cameFromProbe
+      ? { leadSteps: 1, lockSteps: 10 }
+      : manual
+        ? { leadSteps: 4, lockSteps: 13 }
+        : { leadSteps: 3, lockSteps: 11 }
+    const stopAt = spec.leadSteps + spec.lockSteps
+    let step = 0
+    setLockSpec(spec)
+    setLockStep(0)
     const timer = setInterval(() => {
-      try { setDrifting(value => !value) }
-      catch (error) { console.log("[IP检测] IP 浮动动画", String(error)) }
-    }, 850)
+      try {
+        step += 1
+        setLockStep(step)
+        if (step >= stopAt) clearInterval(timer)
+      } catch (error) {
+        console.log("[IP检测] 电子钟锁定跳字", String(error))
+        clearInterval(timer)
+      }
+    }, CLOCK_TICK_MS)
     return () => clearInterval(timer)
-  }, [scanning, ip])
+  }, [ip, round, probing, manual])
 
-  const rollingIP = [0, 1, 2, 3].map(index =>
-    String((frame * (47 + index * 18) + 29 + index * 61) % 256)).join(".")
-  const display = ip ? formatIPAddress(ip, privacy) : scanning ? formatIPAddress(rollingIP, privacy) : "—"
+  const slots = !ip
+    ? probing
+      ? clockProbeFrame(probeTick)
+      : { text: "—", separatorLit: true, settled: true, lockedCount: 1 }
+    : clockLockFrame(target, lockStep, lockSpec.leadSteps, lockSpec.lockSteps)
 
-  return <HStack key={ip ? "resolved" : "pending"} spacing={3} frame={{ maxWidth: "infinity", alignment: "leading" }}
-    offset={{ x: scanning && !ip && drifting ? 1.2 : 0, y: scanning && !ip && drifting ? -0.65 : 0 }}
-    animation={{ animation: Animation.smooth({ duration: 0.82, extraBounce: 0.02 }), value: drifting }}>
-    <Text font={22} fontDesign="monospaced" fontWeight="medium" foregroundStyle={CODE.input}
-      lineLimit={2} minScaleFactor={0.55} contentTransition="numericText"
-      animation={{ animation: Animation.easeOut(0.16), value: display }}
-      frame={{ maxWidth: "infinity", alignment: "leading" }}>{display}</Text>
+  const displayText = slots.text || PROBE_SKELETON
+  const lineCount = Math.min(3, wrapClockLines(displayText, 13.8).length)
+  const height = lineCount === 1 ? 34 : lineCount === 2 ? 52 : 72
+
+  return <HStack frame={{ maxWidth: "infinity", minHeight: height, alignment: "leading" }}
+    animation={{ animation: Animation.easeOut(0.22), value: height }}>
+    <Canvas opaque={false}
+      modifiers={modifiers().frame({ maxWidth: "infinity", height })}
+      draw={(ctx, size) => drawSevenSegmentClock(ctx, size, displayText, slots.separatorLit, dark)} />
   </HStack>
 }
 
@@ -486,7 +679,7 @@ export default function IPPage({ initialAddress }: { initialAddress?: string }) 
       setCopied(false)
       setMapExpanded(false)
       setState(previous => run === request.current
-        ? { ...EMPTY, ip: address || "", manual, rtcLoading: !manual, networkLoading: !manual } : previous)
+        ? { ...EMPTY, ip: address || "", manual, rtcLoading: !manual, networkLoading: !manual, round: run } : previous)
       setQueryError("")
       setSearchOpen(false)
     }, Animation.easeOut(0.28))
@@ -579,15 +772,18 @@ export default function IPPage({ initialAddress }: { initialAddress?: string }) 
       }
       update({ ip, source })
       if (!manual) startNetwork(ip)
+      let lookupCoreComplete = false
       const lookupTask = lookupAddress(ip, true, controller.signal)
         .then(result => {
           latestResult = result
+          lookupCoreComplete = !!result.info
           coreResultReady = true
           update({ result, lookupLoading: false, error: result.info ? null : "归属查询暂不可用，已保留同地址风险数据" })
           saveSnapshot()
           return result
         })
         .catch(error => {
+          lookupCoreComplete = false
           update({ lookupLoading: false, error: String(error).replace(/^Error: /, "") })
           return null
         })
@@ -610,7 +806,10 @@ export default function IPPage({ initialAddress }: { initialAddress?: string }) 
 
       await Promise.all([lookupTask, geoTask])
       if (run !== request.current) return
-      update({ loading: false, updatedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }) })
+      // 只有核心归属成功才记录本轮完成时间；失败保持 updatedAt 为空并在右上角提示未完成。
+      update(lookupCoreComplete
+        ? { loading: false, coreComplete: true, updatedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }) }
+        : { loading: false, coreComplete: false, updatedAt: "" })
       flushNow()
       await Promise.all([rtcTask, pureTask, networkTask])
       if (run !== request.current) return
@@ -618,7 +817,8 @@ export default function IPPage({ initialAddress }: { initialAddress?: string }) 
     } catch (error) {
       if (run !== request.current) return
       if (!manual && !networkTask) startNetwork(null)
-      update({ loading: false, lookupLoading: false, pureLoading: false, error: String(error).replace(/^Error: /, "") })
+      update({ loading: false, lookupLoading: false, pureLoading: false, coreComplete: false, updatedAt: "",
+        error: String(error).replace(/^Error: /, "") })
     }
     // 收尾提交不等待节流窗口，避免最后一条结果多停留一帧。
     flushNow()
@@ -741,7 +941,7 @@ export default function IPPage({ initialAddress }: { initialAddress?: string }) 
                   : <HStack key="ip-display" spacing={3}
                     frame={{ maxWidth: "infinity", alignment: "leading" }}
                     transition={Transition.opacity().combined(Transition.offset({ x: 0, y: -7 }))}>
-                    <IPScanValue ip={state.ip} scanning={state.loading} privacy={privacy} />
+                    <IPScanValue ip={state.ip} scanning={state.loading} privacy={privacy} manual={state.manual} round={state.round} />
                     <IconButton icon={privacy ? "eye.slash" : "eye"} label={privacy ? "显示完整 IP" : "隐藏 IP"}
                       action={togglePrivacy} active={!privacy} />
                     <IconButton icon={copied ? "checkmark" : "doc.on.doc"} label={copied ? "已复制" : "复制完整 IP"}

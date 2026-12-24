@@ -1,45 +1,46 @@
 {
-  "description": "IP lookup, risk score, streaming unlock checks and network diagnostics in one page; results are saved as a shared snapshot for the home screen widget.",
-  "localizedNames": {
-    "ja": "",
-    "pt": "",
-    "fr": "",
-    "it": "",
-    "ru": "",
-    "en": "Report ip",
-    "es": "",
-    "zh": "Report ip",
-    "de": ""
+  "entry" : "index.tsx",
+  "icon" : "antenna.radiowaves.left.and.right",
+  "remoteDefinitionId" : null,
+  "runInApp" : false,
+  "name" : "Report ip",
+  "author" : null,
+  "version" : "1.3.1",
+  "remoteResource" : {
+    "autoUpdateInterval" : null,
+    "url" : "https:\/\/github.com\/worldhellotravel1999-hue\/Scripting\/tree\/main\/检测",
+    "hash" : "b3912c99457cb886ed03d39ef827c099"
   },
-  "icon": "antenna.radiowaves.left.and.right",
-  "remoteDefinitionId": null,
-  "entry": "index.tsx",
-  "version": "1.3.1",
-  "localizedDescriptions": {
-    "ja": "",
-    "fr": "",
-    "es": "",
-    "zh": "IP 查询、风险评分、流媒体解锁检测与网络诊断融合在同一页面，检测结果保存为共享快照供主屏幕小组件读取。",
-    "it": "",
-    "en": "IP lookup, risk score, streaming unlock checks and network diagnostics in one page; results are saved as a shared snapshot for the home screen widget.",
-    "pt": "",
-    "ru": "",
-    "de": ""
+  "localizedNames" : {
+    "ja" : "",
+    "es" : "",
+    "ru" : "",
+    "pt" : "",
+    "en" : "",
+    "it" : "",
+    "zh" : "",
+    "de" : "",
+    "fr" : ""
   },
-  "author": {
-    "name": "worldhellotravel1999-hue",
-    "github": "worldhellotravel1999-hue"
+  "color" : "rgba(174, 109, 216, 1)",
+  "description" : "推荐Fast & Lightweight — Simple, efficient, and easy to use.",
+  "intentInputTypes" : [
+
+  ],
+  "contributors" : [
+
+  ],
+  "permissions" : null,
+  "localizedDescriptions" : {
+    "es" : "",
+    "it" : "",
+    "en" : "",
+    "ru" : "",
+    "zh" : "",
+    "fr" : "",
+    "ja" : "",
+    "de" : "",
+    "pt" : ""
   },
-  "contributors": [],
-  "intentInputTypes": [],
-  "remoteResource": {
-    "url": "https://github.com/worldhellotravel1999-hue/Scripting/tree/main/检测",
-    "hash": "ef5703caf9727a385344f8ee32c836cf",
-    "autoUpdateInterval": null
-  },
-  "color": "rgba(174, 109, 216, 1)",
-  "iconImage": "",
-  "runInApp": false,
-  "permissions": [],
-  "name": "Report ip"
+  "iconImage" : ""
 }

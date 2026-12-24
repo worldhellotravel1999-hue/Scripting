@@ -84,6 +84,24 @@ export function networkTypeLabel(value: string | null | undefined): string | nul
   return Object.prototype.hasOwnProperty.call(labels, key) ? labels[key] : value
 }
 
+/**
+ * 顶部状态行文案：核心归属查询未完成时不显示本轮完成时间，避免给用户“已检测完”的假象。
+ */
+export function overviewStatusLine(input: {
+  loading: boolean
+  pureLoading: boolean
+  networkLoading: boolean
+  rtcLoading: boolean
+  updatedAt: string
+  coreComplete: boolean
+}): string {
+  if (input.loading) return "正在检测…"
+  if (!input.coreComplete || !input.updatedAt) return "检测未完成 · 可下拉重试"
+  if (input.pureLoading) return "补充 IPPure…"
+  if (input.networkLoading || input.rtcLoading) return "补充网络诊断…"
+  return input.updatedAt
+}
+
 /** 使用 UTC 展示数据库记录时间，避免与归属时区或本机检测时间混淆。 */
 export function detectionTime(value: string | null | undefined): string | null {
   if (!value || !Number.isFinite(Date.parse(value))) return null

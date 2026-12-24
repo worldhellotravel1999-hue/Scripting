@@ -2,9 +2,10 @@ import { Script } from "scripting"
 import { canonicalAddress, expandIPv6, formatIPAddress, isPublicExitAddress, parseIPInfo } from "../utils/ip"
 import { collectGeoRow, sameIP, withTimeout } from "../utils/geo"
 import { validIPAddress, parseProxyCheck, assembleLookupResult } from "../utils/lookup"
-import { parseIPPure } from "../utils/ippure"
+import { parseIPPure, extractIPPurePagePayload } from "../utils/ippure"
 import { normalizeRTCAddress, rtcAddressScope, parseWebRTC, assessWebRTC } from "../utils/webrtc"
-import { detectionTime, locationDetails, networkDetails, networkIdentity, networkTypeLabel } from "../utils/details"
+import { detectionTime, locationDetails, networkDetails, networkIdentity, networkTypeLabel, overviewStatusLine } from "../utils/details"
+import { serviceRegionLabel } from "../network_section"
 import { activeRiskFlags, hasKnownRiskFlags, hasRiskScore, shouldShowRiskScale } from "../utils/flags"
 import { scoreModules } from "../score_modules"
 import { buildWidgetSnapshot, parseWidgetSnapshot } from "../utils/widget_sync"
@@ -224,6 +225,108 @@ async function run() {
     { ...base, risk: 35, riskIP: "1.1.1.1", cf: { ip: "1.1.1.1", risk_score: 67 } }, null), ip)).every(value => value === null))
   check("异常评分不会让系数分区出现", () => Object.values(scoreModules(parseIPPure(ip,
     { ...base, risk: "35", riskIP: ip, cf: { ip, risk_score: 101 } }, null), ip)).every(value => value === null))
+
+  // Bug 1 回归：IPPure 线上真实响应信封 { ok:true, my_ip:"<请求方出口>", data:{ risk_score } }。
+  // 顶层 my_ip 是访问者出口而不是目标 IP，data 里没有 ip 字段；评分必须绑定到本次请求的目标 riskTarget。
+  check("IPPure 真实响应信封映射出目标 IP 风险分", () => {
+    const payload = extractIPPurePagePayload({
+      basic: { ip, asn: { number: 15169 } },
+      riskEnvelope: { ok: true, my_ip: "156.246.90.250", data: { risk_score: 58 } },
+      riskTarget: ip,
+    }, ip)
+    const report = parseIPPure(ip, payload, null)
+    return payload.risk === 58 && payload.riskIP === ip && report.risk === 58
+      && report.source === "网页" && !report.note && scoreModules(report, ip).ippure !== null
+  })
+  check("IPPure 查询非本机地址时不把 my_ip 当评分归属", () => {
+    const payload = extractIPPurePagePayload({
+      riskEnvelope: { ok: true, my_ip: "1.1.1.1", data: { risk_score: 58 } },
+      riskTarget: ip,
+    }, ip)
+    return parseIPPure(ip, payload, null).risk === 58
+  })
+  check("IPPure 响应体自带冲突 ip 字段时拒绝采信", () => {
+    const payload = extractIPPurePagePayload({
+      riskEnvelope: { ok: true, my_ip: "1.1.1.1", data: { risk_score: 58, ip: "1.1.1.1" } },
+      riskTarget: ip,
+    }, ip)
+    return payload.riskIP === "1.1.1.1" && parseIPPure(ip, payload, null).risk === null
+  })
+  check("IPPure 响应体自带同址 ip 字段时采信", () => {
+    const payload = extractIPPurePagePayload({
+      riskEnvelope: { ok: true, data: { risk_score: 0, ip: ip } },
+      riskTarget: ip,
+    }, ip)
+    return parseIPPure(ip, payload, null).risk === 0
+  })
+  check("IPPure 信封 ok=false 或 riskTarget 为空时不借分", () => {
+    const notOk = extractIPPurePagePayload({
+      riskEnvelope: { ok: false, data: { risk_score: 88 } }, riskTarget: ip,
+    }, ip)
+    const noTarget = extractIPPurePagePayload({
+      riskEnvelope: { ok: true, data: { risk_score: 88 } }, riskTarget: null,
+    }, ip)
+    return notOk.risk === null && noTarget.risk === null
+      && parseIPPure(ip, notOk, null).risk === null && parseIPPure(ip, noTarget, null).risk === null
+  })
+  check("IPPure 真实零分信封保留且显示系数分区", () => {
+    const payload = extractIPPurePagePayload({
+      riskEnvelope: { ok: true, my_ip: "1.1.1.1", data: { risk_score: 0 } }, riskTarget: ip,
+    }, ip)
+    return parseIPPure(ip, payload, null).risk === 0 && scoreModules(parseIPPure(ip, payload, null), ip).ippure !== null
+  })
+  check("IPPure 越界或非数值风险分拒绝", () => {
+    const bad = [-1, 101, Number.NaN, Infinity, "58" as unknown as number]
+    return bad.every(value => extractIPPurePagePayload({
+      riskEnvelope: { ok: true, data: { risk_score: value } }, riskTarget: ip,
+    }, ip).risk === null)
+  })
+  check("IPPure Pinia 快照兜底使用本次 target 且优先采信封", () => {
+    const piniaOnly = extractIPPurePagePayload({ riskStore: { data: { risk_score: 37 } } }, ip)
+    const both = extractIPPurePagePayload({
+      riskEnvelope: { ok: true, data: { risk_score: 19 } }, riskTarget: ip,
+      riskStore: { data: { risk_score: 99 } },
+    }, ip)
+    return parseIPPure(ip, piniaOnly, null).risk === 37 && parseIPPure(ip, both, null).risk === 19
+  })
+  check("IPPure 信封无有效评分时回退到 Pinia 快照", () => {
+    const payload = extractIPPurePagePayload({
+      riskEnvelope: { ok: true, data: {} }, riskTarget: ip,
+      riskStore: { data: { risk_score: 41 } },
+    }, ip)
+    return payload.risk === 41 && payload.riskIP === ip && parseIPPure(ip, payload, null).risk === 41
+  })
+  check("IPPure 内联进 WebView 的提取函数不依赖外部闭包", () => {
+    const fn = new Function(`return (${extractIPPurePagePayload.toString()})`)() as typeof extractIPPurePagePayload
+    const payload = fn({ riskEnvelope: { ok: true, my_ip: "1.1.1.1", data: { risk_score: 64 } }, riskTarget: ip }, ip)
+    return payload.risk === 64 && payload.riskIP === ip
+  })
+
+  // Bug 3 回归：核心归属失败时不显示“本轮完成”时间。
+  check("状态行在归属失败且无完成时间时提示未完成", () => {
+    const text = overviewStatusLine({ loading: false, pureLoading: false, networkLoading: false, rtcLoading: false, updatedAt: "", coreComplete: false })
+    return text.includes("未完成") && !/^\d{2}:/.test(text)
+  })
+  check("状态行只在本轮完成且核心成功后显示完成时间", () => {
+    const baseLine = { loading: false, pureLoading: false, networkLoading: false, rtcLoading: false, coreComplete: true }
+    return overviewStatusLine({ ...baseLine, updatedAt: "21:30:05" }) === "21:30:05"
+      && overviewStatusLine({ ...baseLine, updatedAt: "21:30:05", coreComplete: false }) !== "21:30:05"
+      && overviewStatusLine({ ...baseLine, updatedAt: "21:30:05", pureLoading: true }) === "补充 IPPure…"
+      && overviewStatusLine({ ...baseLine, updatedAt: "21:30:05", loading: true }) === "正在检测…"
+      && overviewStatusLine({ ...baseLine, updatedAt: "21:30:05", networkLoading: true }) === "补充网络诊断…"
+  })
+
+  // Bug 5 回归：已完成但无地区码的服务显示“未取得”，只有尚未返回的服务才显示“检测中…”。
+  check("服务地区码仅对未检测项显示检测中", () => {
+    const doneNoRegion = { state: "reachable" as const, regionCode: "", detail: "HTTP 200 · 页面可访问" }
+    const pendingItem = { state: "unknown" as const, regionCode: "", detail: "未检测" }
+    const hasRegion = { state: "restricted" as const, regionCode: "US", detail: "HTTP 403" }
+    return serviceRegionLabel(doneNoRegion, true) === "未取得"
+      && serviceRegionLabel(doneNoRegion, false) === "未取得"
+      && serviceRegionLabel(pendingItem, true) === "检测中…"
+      && serviceRegionLabel(pendingItem, false) === "未取得"
+      && serviceRegionLabel(hasRegion, true) === "US"
+  })
 
   const info: IPInfo = { query: ip, status: "success", country: "美国", countryCode: "US", regionName: "", city: "", isp: "Example", org: "example", as: "", lat: 37, lon: -122, timezone: "Etc/UTC", offset: 0 }
   check("地理详情保留 UTC 0 偏移", () => locationDetails(info).some(row => row.value === "Etc/UTC · UTC+00:00"))

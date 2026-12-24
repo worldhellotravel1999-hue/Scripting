@@ -154,6 +154,18 @@ export function advanceTimeline(current: number | null, raw: number, seconds: nu
   return Math.min(raw, current + seconds * (1 + Math.min(5, Math.max(0, lag - 0.12) * 12)))
 }
 
+/**
+ * 曲线窗口裁剪起点：找到第一个 t >= from 的采样后回退 1 位，
+ * 让折线与渐变面积从画布左边缘外延伸进来再被裁切，消除 from 到首个采样之间的留白缝。
+ * 若窗口内没有任何采样（全在 from 左侧），返回 rows.length 让调用方跳过。
+ */
+export function chartWindowStart(rows: readonly { t: number }[], from: number): number {
+  let start = 0
+  while (start < rows.length && rows[start].t < from) start++
+  if (start >= rows.length) return rows.length
+  return start > 0 ? start - 1 : 0
+}
+
 export function speedGrade(mbps: number | null | undefined): string {
   if (mbps == null || !Number.isFinite(mbps)) return "—"
   if (mbps >= 300) return "极快"

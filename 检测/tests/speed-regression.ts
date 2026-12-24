@@ -2,6 +2,7 @@ import { AbortController, Script } from "scripting"
 import {
   EMPTY_SPEED, SPEED_BUDGET, advanceTimeline, approach, awaitSpeedOperation, formatMbps, formatTraffic, linkKind, mbpsFrom,
   median, niceMax, parseSpeedRecord, peakSpeed, phaseLabel, recordFromState, samplesOf, speedGrade,
+  chartWindowStart,
   steadySpeed, summarizeLatency,
 } from "../utils/speedtest"
 import type { SpeedSample } from "../utils/speedtest"
@@ -95,6 +96,22 @@ check("时间轴逐帧收敛到采样值", () => {
   for (let index = 0; index < 40; index++) cursor = advanceTimeline(cursor, 6, 0.1)
   return cursor === 6
 })
+
+check("曲线窗口起点回退一个采样以消除左边缘留白", () => {
+  // from = 6：3.5 在窗口外，回退到它作为起笔；xOf(3.5) < 0，线段从画布左边缘外延伸进来。
+  const rows = [sample(0, 5), sample(3.5, 8), sample(6.4, 12), sample(7, 15)]
+  const idx = chartWindowStart(rows, 6)
+  return idx === 1 && rows[idx].t < 6 && rows[idx + 1].t >= 6
+})
+check("曲线窗口起点首点就在窗口内时不回退越界", () => {
+  const rows = [sample(6.2, 10), sample(7, 15)]
+  return chartWindowStart(rows, 6) === 0
+})
+check("曲线窗口起点全部早于窗口时跳过", () => {
+  const rows = [sample(0, 5), sample(2, 10), sample(4, 20)]
+  return chartWindowStart(rows, 6) === rows.length
+})
+check("曲线窗口起点空数组安全返回 0", () => chartWindowStart([], 6) === 0)
 
 check("Wi-Fi 接口识别", () => linkKind("Wi-Fi 接口").label === "Wi-Fi" && !linkKind("Wi-Fi 接口").cellular)
 check("蜂窝接口识别", () => linkKind("蜂窝接口").label === "蜂窝数据" && linkKind("蜂窝接口").cellular)

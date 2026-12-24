@@ -223,7 +223,7 @@ export async function fetchExitProbe(signal?: AbortSignal): Promise<{ address: s
     }
     EXIT_PROBE_APIS.forEach((apiUrl, index) => {
       const localSignal = signal ? AbortSignal.any([signal, controllers[index].signal]) : controllers[index].signal
-      void fetch(apiUrl, { timeout: 2, signal: localSignal })
+      void fetch(apiUrl, { timeout: 5, signal: localSignal })
         .then(async response => {
           if (!response.ok) return null
           const raw = (await response.text().catch(() => "")).trim()
